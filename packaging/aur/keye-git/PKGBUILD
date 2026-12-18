@@ -1,0 +1,63 @@
+# Maintainer: amreshh <https://github.com/amreshh>
+#
+# kEye from the latest commit on main, built with its eBPF programs: that
+# needs bpf-linker and the Rust standard library's source. `cargo xtask
+# build` builds the eBPF programs for the BPF target without makepkg's
+# RUSTFLAGS (they are for the host), then kEye with them built in.
+
+pkgname=keye-git
+_pkgname=keye
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Terminal system monitor that uses eBPF to see what /proc misses (latest commit)'
+arch=('x86_64')
+url='https://github.com/amreshh/kEye'
+license=('GPL-2.0-or-later')
+depends=('glibc' 'libgcc')
+makedepends=('bpf-linker' 'cargo' 'git' 'rust-src')
+optdepends=('nvidia-utils: NVIDIA GPU load, memory and processes'
+            'libcap: setcap, to run kEye without sudo')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+install=keye.install
+source=("$_pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+# 1.2.3.r4.gabc1234: four commits after the tag v1.2.3. Before the first
+# release, the Cargo.toml version and the number of commits.
+pkgver() {
+  cd "$_pkgname"
+  if git describe --long --tags --match 'v*' > /dev/null 2>&1; then
+    git describe --long --tags --match 'v*' --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf '%s.r%s.g%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" \
+      "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+  cargo fetch --locked --manifest-path keye-ebpf/Cargo.toml
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  # What `keye --version` reports.
+  export KEYE_VERSION="$pkgver" KEYE_COMMIT="$(git rev-parse HEAD)"
+  cargo run --locked --quiet --package xtask -- build --release --locked
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --locked --package keye --package keye-common
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 target/release/keye "$pkgdir/usr/bin/keye"
+  install -Dm644 README.md keye.example.toml -t "$pkgdir/usr/share/doc/$_pkgname/"
+}

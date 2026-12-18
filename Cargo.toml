@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["keye", "keye-common", "xtask"]
+default-members = ["keye", "keye-common"]
+# The eBPF crate builds for bpfel-unknown-none with build-std, so it is its own
+# workspace. `cargo xtask build-ebpf` builds it; see README.md.
+exclude = ["keye-ebpf"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"  # aya 0.16
+license = "GPL-2.0-or-later"
+repository = "https://github.com/amreshh/kEye"
+
+[workspace.dependencies]
+keye-common = { path = "keye-common", default-features = false }
+anyhow = "1"
+libc = "0.2"
+ratatui = "0.30"
+aya = "0.16"
+nvml-wrapper = "0.13"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+unicode-width = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

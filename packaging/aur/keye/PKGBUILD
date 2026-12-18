@@ -1,0 +1,48 @@
+# Maintainer: amreshh <https://github.com/amreshh>
+#
+# kEye from a release tag, built with its eBPF programs: that needs
+# bpf-linker and the Rust standard library's source. `cargo xtask build`
+# builds the eBPF programs for the BPF target without makepkg's RUSTFLAGS
+# (they are for the host), then kEye with them built in.
+
+pkgname=keye
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Terminal system monitor that uses eBPF to see what /proc misses'
+arch=('x86_64')
+url='https://github.com/amreshh/kEye'
+license=('GPL-2.0-or-later')
+depends=('glibc' 'libgcc')
+makedepends=('bpf-linker' 'cargo' 'git' 'rust-src')
+optdepends=('nvidia-utils: NVIDIA GPU load, memory and processes'
+            'libcap: setcap, to run kEye without sudo')
+install=keye.install
+source=("$pkgname::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+  cargo fetch --locked --manifest-path keye-ebpf/Cargo.toml
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  # What `keye --version` reports.
+  export KEYE_VERSION="$pkgver" KEYE_COMMIT="$(git rev-parse HEAD)"
+  cargo run --locked --quiet --package xtask -- build --release --locked
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --locked --package keye --package keye-common
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/keye "$pkgdir/usr/bin/keye"
+  install -Dm644 README.md keye.example.toml -t "$pkgdir/usr/share/doc/$pkgname/"
+}

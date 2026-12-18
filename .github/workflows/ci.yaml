@@ -1,0 +1,910 @@
+name: ci
+
+# What runs when:
+#
+#   push to dev    tests, then build kEye with its eBPF programs and
+#                  smoke-test it on the runner's kernel (skipped when the
+#                  code didn't change, e.g. dev reset to main after a merge)
+#   pull request   tests (and their code coverage, compared with the base
+#                  branch's), lint, security and dependency review side by
+#                  side, then the build and its smoke test: `sudo keye
+#                  --check` loads and attaches every eBPF program on the
+#                  runner's kernel and runs its self-test, and the UI starts
+#                  in a terminal, with made-up data and live. A comment on
+#                  the PR sums up the results, with the code coverage, the
+#                  dependency review, the zizmor findings and the smoke
+#                  test's checks.
+#   push to main   the release, with no checks: the branch rules only merge a
+#                  pull request whose checks passed, up to date with main, so
+#                  main has exactly the files it checked. The release: kEye
+#                  built from main with the next version (see below) set in
+#                  it, smoke-tested like a pull request's, a git tag v1.2.3
+#                  and a GitHub Release with the binary and its SHA-256, whose
+#                  notes list what changed, by area.
+#                  Alongside, the cache job keeps the Rust caches current for
+#                  pull requests (see Caches below)
+#   tag v1.2.3     every check, then a GitHub Release for the tag with the
+#                  binary (manual; the tag must be on main). A tag like
+#                  v1.2.3-rc1 makes a pre-release.
+#
+#   Changes to nothing but the docs (Markdown files and assets/) skip the
+#   tests, build and release once the rest has passed them. A pull request
+#   still runs the quick checks, the spell check among them (see plan).
+#
+#   plan ─┬─ test ─────────┐
+#         ├─ lint ─────────┤               ┌─ release (main, tags)
+#         ├─ security ─────┼─── build ─────┤
+#         ├─ dependencies ─┘               └─ report (pull requests)
+#         └─ cache (main)
+#
+# lint and security are in their own files and called from here; security
+# also runs weekly on its own. CodeQL is a workflow of its own (codeql.yaml),
+# which also runs on main. dependencies runs GitHub's dependency review on
+# pull requests: they fail when they add or change a dependency to a version
+# with a known HIGH or CRITICAL vulnerability (settings and bypasses in
+# .github/dependency-review.yaml). Vulnerabilities found later in released
+# dependencies come from Dependabot alerts, which open the fixes as pull
+# requests. zizmor fails the checks on any finding, and its findings are a
+# table in the run summary and the pull request comment. `checks` sums up
+# the checks for branch rules.
+#
+# Version on main: bumps the patch of the latest vX.Y.Z tag. Put "#minor" or
+# "#major" in a commit message (e.g. the merge commit) to bump that instead.
+# With no tags yet, the first release uses the version in Cargo.toml.
+#
+# Caches: the jobs that compile Rust for checks (test, lint's clippy) restore
+# the dependencies they compiled before from the Actions cache, and only main
+# saves them: after a merge, the cache job compiles what they compile. A
+# pull request can read the caches of main and of the branch it goes into,
+# but not another pull request's: one that saved its own sped up only its
+# own later runs, and every new pull request (each Dependabot one) compiled
+# everything again. The build job compiles from scratch: what's released
+# never comes from a cache. Tools are release binaries, checked against
+# their SHA-256, rather than compiled.
+on:
+  push:
+    branches: [dev, main]
+    # Version-shaped tags only, so a stray tag like "vtest" never triggers a release.
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a release halfway (tag pushed but no release yet).
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# No token permissions unless a job asks for them.
+permissions: {}
+
+env:
+  # The docs, as git pathspecs separated by spaces. Every other file is the
+  # code, which the fingerprint in plan covers.
+  DOCS: ":(exclude)*.md :(exclude)assets/"
+  # The crates the tests (and their coverage) cover: the test and cache jobs.
+  # (xtask is the build tooling; keye-ebpf is built, not unit-tested.)
+  TEST_PACKAGES: "-p keye -p keye-common"
+  # cargo-llvm-cov, which measures the tests' coverage: a release binary,
+  # checked against its SHA-256 (of cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz).
+  LLVM_COV_VERSION: 0.9.2
+  LLVM_COV_SHA256: 8d863ab2df1fb53d4f41052b3fa4627ac003d00c46a6388ce037d17472c504ef
+
+jobs:
+  # Decides what this run has to do. Docs changes (DOCS) don't need the tests,
+  # a build or a release:
+  # - Pull requests and dev pushes skip the checks when the code (every file
+  #   but the docs) already passed them: the build job remembers each code
+  #   version that passed, in the Actions cache. This also skips dev after
+  #   it's reset to main. Pull requests skip only the slow ones (tests,
+  #   rustfmt, clippy): the rest is quick, and the spell check covers the
+  #   docs. Dependency review always runs.
+  # - main runs no checks (its pull request did) and releases only when more
+  #   than the docs changed since the last release.
+  # Manual runs and tags always run everything.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      previous: ${{ steps.next.outputs.previous }}
+      key: ${{ steps.code.outputs.key }}
+      tested: ${{ steps.tested.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the release tags, on main
+          persist-credentials: false
+
+      # dev pushes only test and build; everything else runs every check.
+      - name: Fingerprint the code
+        id: code
+        run: |
+          read -ra docs <<< "$DOCS"
+          code=$(git ls-files -s -- . "${docs[@]}" | sha256sum | cut -d' ' -f1)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/dev ]; then
+            checks=dev
+          else
+            checks=all
+          fi
+          echo "key=ci-passed-$checks-$code" >> "$GITHUB_OUTPUT"
+
+      # Only looks the key up: nothing from the cache goes into a build.
+      - name: Did this code already pass?
+        id: tested
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-passed
+          key: ${{ steps.code.outputs.key }}
+          lookup-only: true
+
+      - name: Say so
+        if: steps.tested.outputs.cache-hit == 'true'
+        run: echo "This code already passed the checks in an earlier run, and only the docs changed since. Skipping them."
+
+      - name: Work out next version
+        id: next
+        if: github.ref == 'refs/heads/main'
+        run: |
+          stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if git tag --points-at HEAD | grep -qE "$stable"; then
+            echo "HEAD is already released, nothing to do"
+            exit 0
+          fi
+
+          last=$(git tag -l 'v*' --sort=-v:refname | grep -E "$stable" | head -1 || true)
+          read -ra docs <<< "$DOCS"
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- . "${docs[@]}"; then
+            echo "Only the docs changed since $last, nothing to release"
+            exit 0
+          fi
+          if [ -z "$last" ]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          else
+            IFS=. read -r major minor patch <<< "${last#v}"
+            log=$(git log "$last..HEAD" --format=%B)
+            if grep -q '#major' <<< "$log"; then
+              version="$((major + 1)).0.0"
+            elif grep -q '#minor' <<< "$log"; then
+              version="$major.$((minor + 1)).0"
+            else
+              version="$major.$minor.$((patch + 1))"
+            fi
+          fi
+
+          echo "Releasing v$version (previous: ${last:-none})"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "previous=$last" >> "$GITHUB_OUTPUT"
+
+  # Every run except code that already passed, pushes to main (their pull
+  # request ran the tests), and manual runs on main with nothing to release.
+  test:
+    needs: plan
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tested != 'true' &&
+      !(github.event_name == 'push' && github.ref == 'refs/heads/main') &&
+      (github.ref != 'refs/heads/main' || needs.plan.outputs.version != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Pull requests: GitHub's test merge commit and its parents, the first
+      # being the base branch, for the code coverage's comparison.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # llvm-tools: what cargo-llvm-cov measures the coverage with.
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
+
+      # The compiled dependencies, keyed on Cargo.lock and the toolchain, from
+      # the cache job on main (see Caches at the top): restored only. zizmor's
+      # cache-poisoning warning doesn't apply: nothing a pull request compiles
+      # is saved, and this cache only speeds up compiling the tests and never
+      # reaches a release.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # zizmor: ignore[cache-poisoning] v2.9.3
+        with:
+          shared-key: test
+          save-if: false
+
+      - name: Install cargo-llvm-cov
+        run: |
+          file="cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/${file}"
+          echo "${LLVM_COV_SHA256}  $RUNNER_TEMP/${file}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # The unit tests (the /proc and sysfs parsers against fixtures, the
+      # eBPF record decoding, the BTF reader against the runner's kernel, the
+      # screens drawn into a buffer), built to record which code they run
+      # (cargo-llvm-cov); the report is the next step's. A build without the
+      # eBPF programs: those are loaded and checked by the build job's smoke
+      # test.
+      - name: Tests
+        run: |
+          read -ra packages <<< "$TEST_PACKAGES"
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked "${packages[@]}"
+
+      # How much of the code the tests run: a table in the run summary and the
+      # pull request comment (.github/scripts/coverage-summary.py), and the
+      # whole report, down to each line, as the coverage-report artifact.
+      # Pull requests also measure the base branch's code (the test merge's
+      # first parent, in a worktree beside this one) to say whether the
+      # coverage went up or down, and how much of what the pull request adds
+      # or changes the tests run. The worktree shares this one's target
+      # directory, so only the workspace's crates are compiled again: cargo
+      # names them the same in both, and cargo llvm-cov deletes the ones it
+      # built here first. A pull request that changes no Rust code or
+      # dependencies has the base's coverage, so that's measured only once.
+      # Not a check: the tests passed, and a problem here only leaves the
+      # coverage out.
+      - name: Code coverage
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          read -ra packages <<< "$TEST_PACKAGES"
+          report="$RUNNER_TEMP/coverage/lcov.info"
+          mkdir -p "$RUNNER_TEMP/coverage"
+          cargo llvm-cov report --locked "${packages[@]}" --lcov --output-path "$report"
+          cargo llvm-cov report --locked "${packages[@]}" --html --output-dir "$RUNNER_TEMP/coverage"
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="$RUNNER_TEMP/base"
+            if git diff --quiet HEAD^1 HEAD -- '*.rs' '*Cargo.toml' Cargo.lock keye.example.toml; then
+              echo "No Rust code or dependency changes: $BASE_REF has this coverage too"
+              args+=(--base "$report")
+            elif git worktree add --detach "$base" HEAD^1 &&
+              (cd "$base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+                cargo llvm-cov --locked "${packages[@]}" --lcov --output-path "$RUNNER_TEMP/base.lcov"); then
+              args+=(--base "$RUNNER_TEMP/base.lcov" --base-root "$base")
+            else
+              echo "::notice::No coverage of $BASE_REF to compare with: its tests didn't build or pass"
+            fi
+            git diff --unified=0 --no-color --find-renames HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/changes.diff"
+            args+=(--base-name "$BASE_REF" --diff "$RUNNER_TEMP/changes.diff")
+          fi
+          python3 -I .github/scripts/coverage-summary.py "$report" "${args[@]}" > "$RUNNER_TEMP/coverage-summary.md"
+          cat "$RUNNER_TEMP/coverage-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # The table, for the pull request comment.
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-summary-coverage
+          path: ${{ runner.temp }}/coverage-summary.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # The LCOV report and the HTML one (html/index.html), down to each line.
+      - name: Coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # lint and security: pull requests, tags and manual runs. Not pushes to dev
+  # (which get the quick tests + build) or to main (whose pull request ran
+  # everything).
+
+  # Formatting and lints (lint.yaml). Without rustfmt and clippy when the code already passed.
+  lint:
+    needs: plan
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      (github.ref != 'refs/heads/main' || needs.plan.outputs.version != '')
+    uses: $/.github/workflows/lint.yaml
+    with:
+      code-passed: ${{ needs.plan.outputs.tested == 'true' }}
+    permissions:
+      contents: read
+
+  # zizmor on the workflows (security.yaml).
+  security:
+    needs: plan
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      !(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')) &&
+      (github.ref != 'refs/heads/main' || needs.plan.outputs.version != '')
+    uses: $/.github/workflows/security.yaml
+    permissions:
+      contents: read
+      security-events: write # zizmor's report
+
+  # Pull requests: GitHub's dependency review fails when one adds a dependency
+  # (a crate, or an action the workflows use), or changes one to a version,
+  # with a known HIGH or CRITICAL vulnerability (settings and bypasses in
+  # .github/dependency-review.yaml). Released dependencies are watched by
+  # Dependabot alerts instead, which open the fixes as pull requests. Runs on
+  # every pull request, also when the code already passed: new
+  # vulnerabilities are published every day.
+  dependencies:
+    needs: plan
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # For the settings file.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dependency review
+        id: review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          config-file: ./.github/dependency-review.yaml
+
+      # Its summary, for the pull request comment, with a heading the size of
+      # the other tables' there.
+      - name: Keep the summary
+        if: ${{ !cancelled() }}
+        env:
+          SUMMARY: ${{ steps.review.outputs.comment-content }}
+        run: |
+          if [ -n "$SUMMARY" ]; then
+            printf '%s\n' "${SUMMARY/<h1>Dependency Review<\/h1>/<h2>Dependency review</h2>}" \
+              > "$RUNNER_TEMP/dependency-review-summary.md"
+          fi
+
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-summary-dependency-review
+          path: ${{ runner.temp }}/dependency-review-summary.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The one check to require in branch rules: fails when any check failed or
+  # was cancelled. (A skipped job counts as passed, so requiring build alone
+  # would let a failed lint through: build is then skipped.)
+  checks:
+    needs: [plan, test, lint, security, dependencies]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: All checks passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "plan, test, lint, security, dependencies: $RESULTS"
+          case " $RESULTS " in
+            *" failure "* | *" cancelled "*) exit 1 ;;
+          esac
+
+  # Runs when the tests passed and no other check failed (lint and security
+  # are skipped on dev pushes), and on pushes to main with something to
+  # release, where nothing runs before it: its pull request passed the checks.
+  build:
+    needs: [plan, test, lint, security, dependencies]
+    if: >-
+      !cancelled() &&
+      (needs.test.result == 'success' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.version != '')) &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      glibc: ${{ steps.package.outputs.glibc }}
+    env:
+      # bpf-linker, which links the eBPF programs: a release binary (with its
+      # own LLVM, which must be at least as new as rustc's), checked against
+      # its SHA-256 (of bpf-linker-x86_64-unknown-linux-musl.tar.zst).
+      BPF_LINKER_VERSION: 0.13.0
+      BPF_LINKER_SHA256: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+      # Pull requests: the head commit (the one `keye --version` names), not
+      # GitHub's test merge commit.
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      # (ref is empty on other events: the default.)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release tag is on main
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag ${GITHUB_REF_NAME} points at a commit that is not on main"
+            exit 1
+          fi
+
+      # rust-src: the eBPF programs are compiled with core built for the BPF
+      # target (-Z build-std, allowed on stable by cargo xtask).
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component rust-src
+
+      - name: Install bpf-linker
+        run: |
+          file="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/${file}"
+          echo "${BPF_LINKER_SHA256}  $RUNNER_TEMP/${file}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar --zstd -xf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/bin" bpf-linker
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Which build this is, for `keye --version` (KEYE_VERSION and
+      # KEYE_COMMIT in keye/build.rs): the version on main and for tags; for
+      # dev and pull requests, Cargo.toml's and the commit.
+      - name: Version
+        id: version
+        env:
+          NEXT: ${{ needs.plan.outputs.version }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) version=${GITHUB_REF_NAME#v} ;;
+            *) version=$NEXT ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # `cargo xtask build --release`: the eBPF programs (keye-ebpf, for the
+      # BPF target), then keye with them built in. Everything as locked,
+      # xtask included.
+      - name: Build
+        env:
+          KEYE_VERSION: ${{ steps.version.outputs.version }}
+          KEYE_COMMIT: ${{ env.SHA }}
+        run: cargo run --locked --quiet --package xtask -- build --release --locked
+
+      # The binary, the license, the README and the example config, as
+      # keye-<version>-x86_64-linux-gnu.tar.gz with its SHA-256; the Debian
+      # package, keye_<version>_amd64.deb (packaging/deb/build.sh), with
+      # its SHA-256; and the oldest glibc the binary runs with (its newest
+      # symbol version), for the release notes. Builds that aren't releases
+      # are Cargo.toml's version +git and the commit.
+      - name: Package
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="keye-${VERSION:-${SHA:0:12}}-x86_64-linux-gnu"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist/$name"
+          cp target/release/keye LICENSE README.md keye.example.toml "$dist/$name/"
+          tar -C "$dist" -czf "$dist/$name.tar.gz" "$name"
+          rm -r "${dist:?}/$name"
+          (cd "$dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          deb=$(MAINTAINER="$GITHUB_REPOSITORY_OWNER <https://github.com/$GITHUB_REPOSITORY/issues>" \
+            packaging/deb/build.sh target/release/keye "${VERSION:-$cargo_version+git${SHA:0:12}}" "$dist")
+          (cd "$dist" && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256")
+          echo "deb=$deb" >> "$GITHUB_OUTPUT"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          glibc=$(objdump -T target/release/keye | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -1)
+          echo "glibc=$glibc" >> "$GITHUB_OUTPUT"
+          cat "$dist/$name.tar.gz.sha256"
+          echo "needs glibc $glibc or newer"
+
+      # Starts the binary the way a user would, so one that doesn't work
+      # can't be merged, or released. `sudo keye --check` loads and attaches
+      # every eBPF program on the runner's kernel (GitHub's runners have
+      # passwordless sudo) and runs its self-test: it starts processes, moves
+      # TCP and UDP traffic and writes to the disk, in known amounts, and
+      # checks kEye reports exactly those. The UI then runs in a terminal for
+      # a few seconds, with made-up data (--demo) and live with eBPF, and
+      # --bench measures kEye's own CPU and memory, live, against the
+      # budget. Every check runs; the results are a table in the run summary
+      # and the pull request comment, with --check's and --bench's reports
+      # under it.
+      - name: Smoke test
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GLIBC: ${{ steps.package.outputs.glibc }}
+          DEB: ${{ steps.package.outputs.deb }}
+        run: |
+          bin=target/release/keye
+          report="$RUNNER_TEMP/check.txt"
+          rows=()
+          failed=""
+          check() { # <what it checks> <function>
+            if "$2"; then
+              rows+=("| $1 | ✅ |")
+            else
+              rows+=("| $1 | ❌ failed |")
+              failed="${failed:+$failed; }$1"
+            fi
+          }
+          # This build's commit, and the release's version on main and for tags.
+          version() {
+            local out
+            out=$("$bin" --version) || return 1
+            echo "$out"
+            [[ "$out" == *"(${SHA:0:12})" ]] && { [ -z "$VERSION" ] || [[ "$out" == "keye $VERSION "* ]]; }
+          }
+          status=0
+          # The runner's user writes the report, not root, as meant.
+          # shellcheck disable=SC2024
+          sudo "$bin" --check > "$report" 2>&1 || status=$?
+          echo "--- keye --check (exit status $status)"
+          cat "$report"
+          # "BTF  /sys/kernel/btf/vmlinux, 12/12 offsets found"
+          offsets() { [[ "$(grep -E '^BTF ' "$report")" =~ ([0-9]+)/([0-9]+)\ offsets ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]; }
+          # "load  ok, 10/10 programs attached"
+          attached() { [[ "$(grep -E '^load ' "$report")" =~ ok,\ ([0-9]+)/([0-9]+)\ programs ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]; }
+          # Every line after "self-test" is ✓ (or – for a check the runner
+          # can't do), and --check passed.
+          selftest() {
+            local lines
+            lines=$(sed -n '/^self-test/,$p' "$report")
+            [ "$status" = 0 ] && grep -q '✓' <<< "$lines" && ! grep -q '✗' <<< "$lines"
+          }
+          # Draws its screen in a 160×50 terminal for 3 seconds (timeout's 124:
+          # it was still running). <log> <command…>: script, or sudo script,
+          # which appends the log file to it.
+          ui() {
+            local log=$1 status=0
+            shift
+            "$@" "$log" < /dev/null > /dev/null || status=$?
+            [ "$status" = 124 ] && grep -q 'kEye' "$log"
+          }
+          term="stty rows 50 cols 160; timeout 3"
+          demo() { ui "$RUNNER_TEMP/demo.log" script -qec "$term $bin --demo"; }
+          # Live, its header says how many probes attached ("probes 14"), with
+          # a colour change between the word and the number.
+          live() {
+            ui "$RUNNER_TEMP/live.log" sudo script -qec "$term $bin" &&
+              sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$RUNNER_TEMP/live.log" | grep -Eq 'probes ?[1-9]'
+          }
+          # Its own cost, live with eBPF for 20 seconds: --bench exits 1
+          # over the budget (1% of a core, 30 MB resident).
+          # The Debian package installs and runs; installed again (an
+          # upgrade, to dpkg), /usr/bin/keye keeps the capabilities it was
+          # given (its preinst and postinst). Removed after.
+          deb() {
+            local caps
+            sudo dpkg -i "$DEB" > /dev/null || return 1
+            /usr/bin/keye --version | grep -q '^keye ' || return 1
+            sudo setcap cap_bpf,cap_perfmon,cap_net_admin+ep /usr/bin/keye || return 1
+            sudo dpkg -i "$DEB" > /dev/null || return 1
+            caps=$(getcap /usr/bin/keye)
+            echo "after an upgrade: $caps"
+            sudo dpkg -r keye > /dev/null || return 1
+            [[ "$caps" == *cap_bpf* ]]
+          }
+          bench_report="$RUNNER_TEMP/bench.txt"
+          bench() {
+            local s=0
+            # The runner's user writes it, as above.
+            # shellcheck disable=SC2024
+            sudo "$bin" --bench=20 > "$bench_report" 2>&1 || s=$?
+            cat "$bench_report"
+            [ "$s" = 0 ] && grep -q 'probes attached' "$bench_report"
+          }
+
+          check "\`keye --version\` names this build (${SHA:0:7})" version
+          check "\`sudo keye --check\`: the kernel's BTF has every struct offset kEye needs" offsets
+          check "\`sudo keye --check\`: every eBPF program loads and attaches" attached
+          check "\`sudo keye --check\`: the self-test sees the processes, traffic and disk writes it made" selftest
+          check "\`keye --demo\` runs and draws its screen" demo
+          check "\`sudo keye\` runs live with eBPF and draws its screen" live
+          check "\`sudo keye --bench\`: under 1% of a core and 30 MB resident, live with eBPF" bench
+          check "The .deb installs, \`/usr/bin/keye\` runs, an upgrade keeps capabilities an admin set" deb
+
+          size=$(stat -c %s "$bin")
+          mb=$(awk -v b="$size" 'BEGIN { printf "%.1f", b / 1e6 }')
+          {
+            echo "## Smoke test"
+            echo
+            echo "This build's binary ($mb MB, glibc $GLIBC or newer), on the runner's kernel, Linux $(uname -r)."
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            printf '%s\n' "${rows[@]}"
+            echo
+            echo "<details><summary><code>sudo keye --check</code></summary>"
+            echo
+            echo '```text'
+            cat "$report"
+            echo '```'
+            echo
+            echo "</details>"
+            echo
+            echo "<details><summary><code>sudo keye --bench=20</code></summary>"
+            echo
+            echo '```text'
+            cat "$bench_report" 2>/dev/null
+            echo '```'
+            echo
+            echo "</details>"
+          } > "$RUNNER_TEMP/smoke-summary.md"
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/smoke-summary.md"
+          if [ -n "$failed" ]; then
+            echo "::error::Smoke test failed: $failed"
+            exit 1
+          fi
+
+      # The table, for the pull request comment.
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-summary-smoke
+          path: ${{ runner.temp }}/smoke-summary.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # The tested binary: what the release job publishes on main and for
+      # tags, and a build to try from any run's page.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keye
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      # Everything this run checks passed: remember this code, so a later run
+      # with only docs changes can skip it (see plan).
+      - name: Mark this code as passed
+        env:
+          KEY: ${{ needs.plan.outputs.key }}
+        run: echo "$KEY" > .ci-passed
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-passed
+          key: ${{ needs.plan.outputs.key }}
+
+  release:
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      ((github.ref == 'refs/heads/main' && needs.plan.outputs.version != '') || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the tag and the release
+      pull-requests: read # the merged pull requests' commits, for the notes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the commits since the previous release
+          persist-credentials: false
+
+      # The binary the build job built and smoke-tested, with its SHA-256.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: keye
+          path: ${{ runner.temp }}/dist
+
+      # What changed since the previous release, by area
+      # (.github/scripts/release-notes.sh): each pull request once, by its
+      # title, with those of its commits that say more. They're the release's
+      # notes, in place of GitHub's generated ones (the same pull requests, in
+      # one list), which are only used without them: the first release, a
+      # tag, or the script failed. Either way the release goes out.
+      - name: Release notes
+        if: github.ref == 'refs/heads/main' && needs.plan.outputs.previous != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          VERSION: v${{ needs.plan.outputs.version }}
+        run: |
+          .github/scripts/release-notes.sh "$PREVIOUS" "$GITHUB_SHA" "$VERSION" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Tags created with GITHUB_TOKEN don't trigger workflows, so this won't
+      # build again. For a pushed tag that already has a release (made on the
+      # website), the files are added to it.
+      - name: Tag and create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT: v${{ needs.plan.outputs.version }}
+          GLIBC: ${{ needs.build.outputs.glibc }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=$NEXT; fi
+          files=("$RUNNER_TEMP"/dist/*.tar.gz "$RUNNER_TEMP"/dist/*.tar.gz.sha256 "$RUNNER_TEMP"/dist/*.deb "$RUNNER_TEMP"/dist/*.deb.sha256)
+          name=$(basename "${files[0]}" .tar.gz)
+          deb=$(basename "$RUNNER_TEMP"/dist/*.deb)
+          # How to install it, before the notes.
+          {
+            echo "## Install"
+            echo
+            echo "\`$name.tar.gz\` is kEye for x86_64 Linux 5.17 or newer, built with BTF, and glibc $GLIBC or newer, with its eBPF programs built in. Check it, unpack it, and run it with sudo or give it the capabilities it needs (see the [README](https://github.com/$GITHUB_REPOSITORY#run-it)):"
+            echo
+            echo '```sh'
+            echo "sha256sum -c $name.tar.gz.sha256"
+            echo "tar -xzf $name.tar.gz"
+            echo "sudo ./$name/keye"
+            echo '```'
+            echo
+            echo "On Debian or Ubuntu with glibc $GLIBC or newer, \`$deb\` installs it as \`/usr/bin/keye\`:"
+            echo
+            echo '```sh'
+            echo "sha256sum -c $deb.sha256"
+            echo "sudo apt install ./$deb"
+            echo '```'
+            echo
+            echo "On Arch Linux, the PKGBUILDs in [packaging/aur](https://github.com/$GITHUB_REPOSITORY/tree/$tag/packaging/aur) build it from source."
+            echo
+            if [ -s "$RUNNER_TEMP/notes.md" ]; then cat "$RUNNER_TEMP/notes.md"; fi
+          } > "$RUNNER_TEMP/body.md"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            exit 0
+          fi
+          args=(--notes-file "$RUNNER_TEMP/body.md")
+          # Without notes of its own, GitHub's generated list follows the install section.
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then args+=(--generate-notes); fi
+          if [[ "$tag" == *-* ]]; then args+=(--prerelease); fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then args+=(--verify-tag); else args+=(--target "$GITHUB_SHA"); fi
+          gh release create "$tag" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$tag" \
+            "${args[@]}"
+
+  # main, after a merge with something to release: compiles what pull requests
+  # compile, for the Rust caches they restore: the test job's (built for the
+  # coverage) and lint's clippy's. The only jobs that save them (see Caches at
+  # the top). Most merges change neither the dependencies nor the toolchain,
+  # which the caches are keyed on: then the entry is already there, is only
+  # looked up and nothing is compiled. Otherwise everything is, as a pull
+  # request without a cache would. Not a check: if it fails, the release still
+  # goes out and pull requests compile what's missing.
+  cache:
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [test, clippy]
+    env:
+      CACHE: ${{ matrix.cache }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As in the test and clippy jobs: the compiler's version is part of the key.
+      - name: Toolchain
+        run: |
+          case "$CACHE" in
+            test) rustup toolchain install stable --profile minimal --component llvm-tools-preview ;;
+            clippy) rustup toolchain install stable --profile minimal --component clippy,rust-src ;;
+          esac
+
+      # Only looks the key up (nothing is restored), and saves at the end when
+      # there was no entry with it, also if a test failed: what compiled is
+      # still worth having.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cache
+        with:
+          shared-key: ${{ matrix.cache }}
+          lookup-only: true
+          cache-on-failure: true
+
+      - name: Install cargo-llvm-cov
+        if: matrix.cache == 'test' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          file="cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/${file}"
+          echo "${LLVM_COV_SHA256}  $RUNNER_TEMP/${file}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # What the test job and lint.yaml's clippy job compile: keep these in
+      # step with them, or the pull requests' jobs compile the difference.
+      # (Clippy on keye-ebpf, a workspace of its own, isn't cached: it's
+      # small.)
+      - name: Compile
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          case "$CACHE" in
+            test)
+              read -ra packages <<< "$TEST_PACKAGES"
+              cargo llvm-cov --no-report --locked "${packages[@]}"
+              ;;
+            clippy)
+              cargo clippy --locked --workspace --all-targets
+              touch "$RUNNER_TEMP/empty.o"
+              KEYE_EBPF_OBJ="$RUNNER_TEMP/empty.o" cargo clippy --locked -p keye --all-targets
+              ;;
+          esac
+
+  # Pull requests: one comment with the results and the tables (code coverage,
+  # dependency review, zizmor, smoke test), updated on every run. (Pull
+  # requests from forks get a read-only token: no comment.)
+  # When the code already passed (only the docs changed), the comment keeps
+  # that run's results.
+  report:
+    needs: [plan, test, lint, security, dependencies, build]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork &&
+      needs.plan.outputs.tested != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write # the comment
+    steps:
+      # The tables: code coverage (test), dependency review (dependencies),
+      # zizmor (security) and the smoke test (build). One is missing when its
+      # job didn't get that far.
+      - name: Get the scan tables
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: scan-summary-*
+          merge-multiple: true
+
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          TEST: ${{ needs.test.result }}
+          LINT: ${{ needs.lint.result }}
+          SECURITY: ${{ needs.security.result }}
+          DEPENDENCIES: ${{ needs.dependencies.result }}
+          BUILD: ${{ needs.build.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          icon() {
+            case "$1" in
+              success) echo "✅ passed" ;;
+              failure) echo "❌ failed" ;;
+              cancelled) echo "⚪ cancelled" ;;
+              skipped) echo "⏭️ skipped" ;;
+              *) echo "$1" ;;
+            esac
+          }
+          marker="<!-- keye-ci-report -->"
+          {
+            echo "$marker"
+            echo "## CI for ${SHA:0:7}"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Tests | $(icon "$TEST") |"
+            echo "| Lint: rustfmt, clippy (with and without eBPF, and the eBPF programs), typos, actionlint | $(icon "$LINT") |"
+            echo "| Security: zizmor | $(icon "$SECURITY") |"
+            echo "| Dependency review | $(icon "$DEPENDENCIES") |"
+            echo "| Build with eBPF, and the smoke test on the runner's kernel | $(icon "$BUILD") |"
+            echo
+            for scan in coverage dependency-review zizmor smoke; do
+              if [ -f "$scan-summary.md" ]; then
+                cat "$scan-summary.md"
+                echo
+              fi
+            done
+            echo "[Run details]($RUN_URL) · [Code scanning alerts for this PR]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/security/code-scanning?query=pr%3A$PR+is%3Aopen)"
+          } > comment.md
+
+          # Update the earlier comment if there is one, so the PR keeps one.
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1)
+          if [ -n "$id" ]; then
+            jq -n --rawfile body comment.md '{body: $body}' |
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" --input - > /dev/null
+          else
+            jq -n --rawfile body comment.md '{body: $body}' |
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input - > /dev/null
+          fi

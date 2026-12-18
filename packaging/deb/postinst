@@ -1,0 +1,13 @@
+#!/bin/sh
+# Sets the capabilities /usr/bin/keye had before an upgrade (see preinst).
+set -e
+if [ "$1" = configure ] && [ -f /run/keye-caps ]; then
+    caps=$(cat /run/keye-caps)
+    rm -f /run/keye-caps
+    if command -v setcap > /dev/null && setcap "$caps" /usr/bin/keye; then
+        echo "keye: kept the capabilities /usr/bin/keye had: $caps"
+    else
+        echo "keye: /usr/bin/keye had capabilities; set them again: sudo setcap $caps /usr/bin/keye" >&2
+    fi
+fi
+exit 0

@@ -1,0 +1,24 @@
+[package]
+name = "keye"
+description = "kEye: a lightweight eBPF terminal system monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["nvidia"]
+# NVIDIA GPU stats through NVML. libnvidia-ml.so is loaded at runtime, so this
+# builds and runs on machines without the NVIDIA driver.
+nvidia = ["dep:nvml-wrapper"]
+
+[dependencies]
+keye-common = { workspace = true, features = ["user"] }
+libc.workspace = true
+ratatui.workspace = true
+aya.workspace = true
+nvml-wrapper = { workspace = true, optional = true }
+serde.workspace = true
+toml.workspace = true
+unicode-width.workspace = true

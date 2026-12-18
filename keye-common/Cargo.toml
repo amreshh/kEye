@@ -1,0 +1,19 @@
+[package]
+name = "keye-common"
+description = "Types shared between kEye's eBPF programs and its userspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Userspace side: implement aya::Pod so the structs can be read from maps.
+user = ["dep:aya"]
+
+[dependencies]
+aya = { workspace = true, optional = true }
+
+[lib]
+path = "src/lib.rs"
