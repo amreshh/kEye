@@ -556,16 +556,10 @@ mod tests {
     }
     #[test]
     fn base64_like_the_rfc() {
-        for (raw, enc) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(raw.as_bytes()), enc);
+        // RFC 4648's test vectors: each prefix of "foobar".
+        let want = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"];
+        for (n, enc) in want.into_iter().enumerate() {
+            assert_eq!(base64(&b"foobar"[..n]), enc);
         }
     }
 }

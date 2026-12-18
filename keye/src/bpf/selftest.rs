@@ -161,7 +161,7 @@ fn ptrace(live: &mut Live, r: &mut Report) {
         Err(e) => return r.line(None, "ptrace", format!("could not start sleep: {e}")),
     };
     let pid = child.id();
-    wait_for_exec(pid, "sleep");
+    wait_for_exec(pid, &["sleep", "30"]);
     live.drain(|_| {});
     // SAFETY: ptrace on our own child; PTRACE_SEIZE does not stop it.
     let rc = unsafe {
@@ -251,11 +251,15 @@ fn me() -> u32 {
 
 // ── exec and exit ───────────────────────────────────────────────────────
 
-/// Waits until `pid` runs `comm` (it has exec'd), up to a second.
-fn wait_for_exec(pid: u32, comm: &str) {
-    let deadline = Instant::now() + Duration::from_secs(1);
+/// Waits, up to 2 s, until `pid` has finished exec'ing `argv`. Its comm
+/// changes early in the exec, and a signal sent then can end the exec
+/// before the exec event fires (a cold page cache leaves time for that);
+/// its command line is in place only once nothing can stop the exec.
+fn wait_for_exec(pid: u32, argv: &[&str]) {
+    let want: Vec<u8> = argv.iter().flat_map(|a| a.bytes().chain([0])).collect();
+    let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == comm) {
+        if std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == want) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -270,7 +274,7 @@ fn processes(live: &mut Live, r: &mut Report) {
         sh.wait()?;
         let mut sleep = Command::new("sleep").arg("30").spawn()?;
         let sleep_pid = sleep.id();
-        wait_for_exec(sleep_pid, "sleep");
+        wait_for_exec(sleep_pid, &["sleep", "30"]);
         // SAFETY: kill(2) on our own child.
         unsafe { libc::kill(sleep_pid as i32, libc::SIGTERM) };
         sleep.wait()?;

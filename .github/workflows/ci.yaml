@@ -536,6 +536,8 @@ jobs:
             [[ "$out" == *"(${SHA:0:12})" ]] && { [ -z "$VERSION" ] || [[ "$out" == "keye $VERSION "* ]]; }
           }
           status=0
+          # The runner's user writes the report, not root, as meant.
+          # shellcheck disable=SC2024
           sudo "$bin" --check > "$report" 2>&1 || status=$?
           echo "--- keye --check (exit status $status)"
           cat "$report"
@@ -561,8 +563,12 @@ jobs:
           }
           term="stty rows 50 cols 160; timeout 3"
           demo() { ui "$RUNNER_TEMP/demo.log" script -qec "$term $bin --demo"; }
-          # Live, its header says how many probes attached ("probes 10 attached").
-          live() { ui "$RUNNER_TEMP/live.log" sudo script -qec "$term $bin" && grep -q 'attached' "$RUNNER_TEMP/live.log"; }
+          # Live, its header says how many probes attached ("probes 14"), with
+          # a colour change between the word and the number.
+          live() {
+            ui "$RUNNER_TEMP/live.log" sudo script -qec "$term $bin" &&
+              sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$RUNNER_TEMP/live.log" | grep -Eq 'probes ?[1-9]'
+          }
           # Its own cost, live with eBPF for 20 seconds: --bench exits 1
           # over the budget (1% of a core, 30 MB resident).
           # The Debian package installs and runs; installed again (an
@@ -582,6 +588,8 @@ jobs:
           bench_report="$RUNNER_TEMP/bench.txt"
           bench() {
             local s=0
+            # The runner's user writes it, as above.
+            # shellcheck disable=SC2024
             sudo "$bin" --bench=20 > "$bench_report" 2>&1 || s=$?
             cat "$bench_report"
             [ "$s" = 0 ] && grep -q 'probes attached' "$bench_report"

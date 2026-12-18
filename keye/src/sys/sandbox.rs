@@ -342,7 +342,7 @@ impl Sandboxes {
                 if n[k] != h[k] {
                     continue;
                 }
-                let parent_inside = parent.is_some_and(|pn| pn[k] != h[k]);
+                let parent_inside = parent.is_some_and(|ns| ns[k] != h[k]);
                 let parent_escaped = self.escaped.get(&p.ppid).is_some_and(|(_, es)| es.iter().any(|e| e.ns == NS[k]));
                 if parent_inside || parent_escaped {
                     let e = Escape {

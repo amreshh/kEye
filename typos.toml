@@ -8,3 +8,6 @@ extend-exclude = [
 
 [default.extend-words]
 ratatui = "ratatui" # the terminal UI library
+snet = "snet" # Falco's fd.snet field: the server's network
+HELO = "HELO" # the SMTP greeting
+thr = "thr" # threads, in the CPU panel's title ("32 thr")

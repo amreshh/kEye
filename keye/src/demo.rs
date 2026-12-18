@@ -885,7 +885,7 @@ pub fn flagged(snap: &Snapshot, pid: u32) -> Option<Flagged> {
         reason: reason.into(),
         allowlisted: false,
     };
-    let anc = |pid, cmd: &str, exited, note: Option<&str>, this| Ancestor {
+    let ancestor = |pid, cmd: &str, exited, note: Option<&str>, this| Ancestor {
         pid,
         cmd: cmd.into(),
         exited,
@@ -934,12 +934,12 @@ pub fn flagged(snap: &Snapshot, pid: u32) -> Option<Flagged> {
                 parent(a("14:30:07", Med, "Run shell untrusted", "T1059.004", Falco, shell)),
             ],
             vec![
-                anc(1, "systemd", false, None, false),
-                anc(812, "nginx: master", false, None, false),
-                anc(815, "nginx: worker", false, None, false),
-                anc(9138, "sh -c \"curl … | sh\"", true, None, false),
-                anc(9140, "sh -i", false, Some("⚠ shell with socket"), false),
-                anc(9123, "[kworker/u8:2]", false, Some("⚠ this"), true),
+                ancestor(1, "systemd", false, None, false),
+                ancestor(812, "nginx: master", false, None, false),
+                ancestor(815, "nginx: worker", false, None, false),
+                ancestor(9138, "sh -c \"curl … | sh\"", true, None, false),
+                ancestor(9140, "sh -i", false, Some("⚠ shell with socket"), false),
+                ancestor(9123, "[kworker/u8:2]", false, Some("⚠ this"), true),
             ],
         ),
         9140 => (
@@ -962,11 +962,11 @@ pub fn flagged(snap: &Snapshot, pid: u32) -> Option<Flagged> {
                 ),
             ],
             vec![
-                anc(1, "systemd", false, None, false),
-                anc(812, "nginx: master", false, None, false),
-                anc(815, "nginx: worker", false, None, false),
-                anc(9138, "sh -c \"curl … | sh\"", true, None, false),
-                anc(9140, "sh -i", false, Some("⚠ this"), true),
+                ancestor(1, "systemd", false, None, false),
+                ancestor(812, "nginx: master", false, None, false),
+                ancestor(815, "nginx: worker", false, None, false),
+                ancestor(9138, "sh -c \"curl … | sh\"", true, None, false),
+                ancestor(9140, "sh -i", false, Some("⚠ this"), true),
             ],
         ),
         _ => return None,
