@@ -1,0 +1,37 @@
+# Dependabot version updates. Read from and opened against the default
+# branch (main); the ci workflow checks and builds them there. Sync dev with
+# main after merging one.
+#
+# "Dependabot security updates" is also on in the repo settings: when a
+# dependency gets a vulnerability with a fix, a PR opens right away, without
+# the cooldown below, also against main.
+version: 2
+updates:
+  # New releases wait a week before they're proposed, so a compromised one
+  # is usually pulled before it reaches this repo. Security fixes don't wait:
+  # they come from the security updates above.
+  - package-ecosystem: cargo
+    # The workspace (keye, keye-common, xtask) and the eBPF programs, a
+    # workspace of their own with their own Cargo.lock.
+    directories: ["/", "/keye-ebpf"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+
+  # Workflow actions are pinned to commits; this updates the commit and the
+  # version comment next to it. (The tools the workflows download, such as
+  # bpf-linker, are pinned by version and SHA-256 in the workflow files and
+  # updated by hand.)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

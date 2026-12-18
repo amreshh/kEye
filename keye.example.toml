@@ -1,0 +1,82 @@
+# kEye configuration. Copy to ~/.config/keye/keye.toml (or
+# $XDG_CONFIG_HOME/keye/keye.toml) and edit; R reloads it in kEye.
+# Under sudo, kEye reads the invoking user's file.
+#
+# Every key is optional: the values shown are the defaults. Paths may start
+# with ~/. kEye never downloads anything: every path points at a file you
+# fetched yourself, and with none set kEye runs on its built-in heuristics.
+# The doctor screen (D) shows what loaded.
+#
+# kEye is observe-only: it never blocks or kills anything on its own.
+
+[ui]
+theme = "default"                 # colours: "default" (dark), "light" for light
+                                  # terminals, "contrast" (white on black, brighter)
+background = "terminal"           # the terminal's own, so transparency shows through;
+                                  # "solid" paints kEye's dark background instead
+cpu_view = "strip"                # CPU panel: "strip" (a bar per CPU, then the total),
+                                  # "spread" (median, p75 and busiest CPU over time) or
+                                  # "heatmap" (every core over time); c cycles them
+mirror = "braille"                # network and disk graphs, below the centre line:
+                                  # "braille", "blocks" (needs Unicode 13 upper eighth
+                                  # blocks in the font) or "reverse" (needs "solid")
+
+[detection]
+enabled = true
+builtin_rules = true
+attack_tags = true                # tag alerts with MITRE ATT&CK technique IDs
+
+[detection.falco]
+rules = []                        # Falco rule files or folders, globs allowed:
+# rules = ["~/.config/keye/falco/*.yaml"]
+                                  # kEye runs them on program starts, writes to the
+                                  # files it watches and new connections; a rule that
+                                  # needs anything else is skipped (D lists why)
+disabled_rules = []               # rule names to skip, * globs allowed
+
+[detection.ip_feed]
+# path = "~/.config/keye/threatfox.csv"
+format = "threatfox-csv"          # ThreatFox's CSV export (IPs, domains, URLs, SHA-256),
+                                  # or "plain": one IP, CIDR or domain per line
+                                  # (hosts-file lines like "0.0.0.0 bad.example" work)
+# warn_if_older_than = "7d"       # number plus s, m, h, d or w
+
+[detection.hash]
+# path = "~/.config/keye/malwarebazaar_sha256.txt"   # SHA-256 list; off when unset.
+                                  # Any 64-hex-digit word on a line counts. Each new
+                                  # binary is hashed once, in the background
+
+[detection.allowlist]                 # `a` on an alert adds to these
+exe = []                          # binaries never alerted on, * globs: ["/usr/bin/bpftool"]
+rules = []                        # rule names never alerted on: ["new-listener"]
+rule_process = []                 # one rule for one process:
+# rule_process = [{ rule = "ptrace-attach", process = "gdb" }]
+
+[geoip]
+# path = "~/.config/keye/dbip-country.mmdb"   # DB-IP Lite or GeoLite2 country
+                                              # database; the CC column shows - without one
+
+[containers]                      # the sandboxes screen (3)
+docker = true                     # name Docker and Podman containers (from their
+                                  # cgroups and the engines' state files, not the API)
+bubblewrap = true                 # find bubblewrap sandboxes
+flatpak_ids = true                # name Flatpak apps; the Flatpak screen (p) compares
+                                  # what each app may do with what it did
+
+[baseline]
+learn_days = 3                    # then alert on first-time processes, ports, countries
+
+[agents]                          # the AI agents screen (4)
+detect = ["claude", "codex", "cursor"]
+                                  # agent programs, by process name, program or script
+                                  # name; a session is one and everything it starts
+project_dirs = []                 # where agents are expected to work, * globs:
+                                  # ["~/src/*"]; a session elsewhere is out of scope
+allowed_hosts = []                # hosts agents may upload to, * globs: ["github.com",
+                                  # "*.npmjs.org"]; when empty, common code and package
+                                  # hosts are allowed. Over 1 MB to any other raises an
+                                  # alert
+
+[export]
+# jsonl = "~/.local/state/keye/alerts.jsonl"
+syslog = false

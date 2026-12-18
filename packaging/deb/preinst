@@ -1,0 +1,12 @@
+#!/bin/sh
+# An upgrade replaces /usr/bin/keye with a new file, which has no file
+# capabilities: remember any an admin gave the old one (postinst sets them
+# again). The package itself sets none.
+set -e
+if [ "$1" = upgrade ] && command -v getcap > /dev/null; then
+    caps=$(getcap /usr/bin/keye 2> /dev/null | awk '{print $NF}')
+    if [ -n "$caps" ]; then
+        printf '%s\n' "$caps" > /run/keye-caps
+    fi
+fi
+exit 0

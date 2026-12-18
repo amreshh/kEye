@@ -1,0 +1,72 @@
+# Areas of the code, by the files a change touches:
+# - Pull requests get a label for each area they touch (workflows/labeler.yaml).
+#   A label that doesn't exist yet is created the first time it's used; set
+#   its colour and description under Issues → Labels.
+# - Release notes list each pull request, and each of its commits that says
+#   more than its title, under the area most of its changed lines are in (a
+#   lock file counts as one line), with the areas in this order
+#   (scripts/release-notes.sh). A file counts for the first area it's in, so
+#   put the more specific areas first; on a tie the earlier area wins.
+
+# Bypassed vulnerabilities (and the rest of the dependency review settings):
+# a maintainer's decision worth a second look.
+security:
+  - changed-files:
+      - any-glob-to-any-file: .github/dependency-review.yaml
+
+# The lock files: what Dependabot changes (before ebpf, which holds one).
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file: ["**/Cargo.lock"]
+
+# The kernel side: the eBPF programs, the record types they share with
+# userspace, and the code that loads them and reads the kernel's BTF.
+ebpf:
+  - changed-files:
+      - any-glob-to-any-file:
+          - keye-ebpf/**
+          - keye-common/**
+          - keye/src/bpf.rs
+          - keye/src/bpf/**
+          - keye/src/btf.rs
+
+# The screens and their colours.
+ui:
+  - changed-files:
+      - any-glob-to-any-file: [keye/src/ui/**, keye/src/theme.rs]
+
+# The detection engine: rules, sources, allowlists, alerts, and the
+# containers, Flatpak and AI-agent checks.
+detection:
+  - changed-files:
+      - any-glob-to-any-file: keye/src/detect/**
+
+# What's read from /proc and sysfs.
+collectors:
+  - changed-files:
+      - any-glob-to-any-file: keye/src/sys/**
+
+# The rest of kEye: the app, the config, the demo data.
+app:
+  - changed-files:
+      - any-glob-to-any-file: [keye/**, keye.example.toml]
+
+# How it's built and packaged: cargo xtask, the workspace, formatting, the
+# Debian and AUR packages.
+build:
+  - changed-files:
+      - any-glob-to-any-file: [xtask/**, .cargo/**, Cargo.toml, rustfmt.toml, packaging/**]
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/workflows/**
+          - .github/actions/**
+          - .github/scripts/**
+          - .github/*.yaml
+          - typos.toml
+
+# The same files ci.yaml treats as docs (no tests, build or release).
+docs:
+  - changed-files:
+      - any-glob-to-any-file: ["**/*.md", assets/**]

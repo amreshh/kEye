@@ -1,0 +1,10 @@
+# Spell check (crate-ci/typos). Words and patterns that look like typos but aren't.
+
+[files]
+extend-exclude = [
+    # The GPL's text, as the FSF publishes it.
+    "LICENSE",
+]
+
+[default.extend-words]
+ratatui = "ratatui" # the terminal UI library

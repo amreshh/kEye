@@ -1,0 +1,22 @@
+pkgbase = keye-git
+	pkgdesc = Terminal system monitor that uses eBPF to see what /proc misses (latest commit)
+	pkgver = 0.1.0.r0.g0000000
+	pkgrel = 1
+	url = https://github.com/amreshh/kEye
+	install = keye.install
+	arch = x86_64
+	license = GPL-2.0-or-later
+	makedepends = bpf-linker
+	makedepends = cargo
+	makedepends = git
+	makedepends = rust-src
+	depends = glibc
+	depends = libgcc
+	optdepends = nvidia-utils: NVIDIA GPU load, memory and processes
+	optdepends = libcap: setcap, to run kEye without sudo
+	provides = keye
+	conflicts = keye
+	source = keye::git+https://github.com/amreshh/kEye.git
+	sha256sums = SKIP
+
+pkgname = keye-git
