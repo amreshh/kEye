@@ -323,6 +323,24 @@ pub fn elide(s: &str, w: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// A process's name for a label: without the hash cargo appends to test
+/// and build binaries (`keye-76d74108a6` → `keye`), and `(self)` after
+/// kEye's own.
+pub fn proc_label(comm: &str, pid: Option<u32>) -> String {
+    let name = match comm.rsplit_once('-') {
+        Some((base, hash))
+            if !base.is_empty()
+                && (8..=16).contains(&hash.len())
+                && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && hash.bytes().any(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => comm,
+    };
+    if pid == Some(std::process::id()) { format!("{name} (self)") } else { name.to_string() }
+}
+
 /// A short name cut in the middle to `w` columns, where its end tells
 /// names apart: `systemd-resolve` → `sys…olve`. Not padded.
 pub fn middle(s: &str, w: usize) -> String {
@@ -473,6 +491,16 @@ mod tests {
         assert_eq!(rate_cell(Some(0.4)), "·");
         assert_eq!(rate_cell(Some(731.0)), bytes(731.0));
         assert_eq!(scale_rate_label(32.0 * 1024.0 * 1024.0), "32MB/s");
+    }
+
+    #[test]
+    fn proc_labels_drop_cargo_hashes() {
+        assert_eq!(proc_label("keye-76d74108a6", Some(1)), "keye");
+        assert_eq!(proc_label("keye-76d74108a6b2c3d4", None), "keye");
+        assert_eq!(proc_label("systemd-resolve", None), "systemd-resolve");
+        // Hex-looking words without a digit are names, not hashes.
+        assert_eq!(proc_label("x-deadbeef", None), "x-deadbeef");
+        assert_eq!(proc_label("cargo", Some(std::process::id())), "cargo (self)");
     }
 
     #[test]

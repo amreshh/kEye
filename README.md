@@ -43,11 +43,12 @@
 
 ### The main screen
 
-- **CPU**: a bar per logical CPU, grouped by L3 cache (AMD CCDs) or into
-  P- and E-cores; the machine's user, system and iowait time over the last
-  minute; and where one CPU ran hot while the rest did not, a dash with the
-  process that did it (`yes 4242 · cpu 5`). `c` switches to the spread
-  across CPUs (median, p75, busiest) or a heatmap of every core.
+- **CPU**: a cell per physical core (the busier of its threads), grouped
+  by L3 cache (AMD CCDs) or into P- and E-cores; a strip of the hottest
+  core each second, with the peak and the process that ran it
+  (`peak 99% · yes · core 5`); and the machine's user, system and iowait
+  time over the last minute. `c` switches to the spread across CPUs
+  (median, p75, busiest) or a heatmap of every core.
 - **Memory** and swap: used, cache and free, their history, and the
   programs using the most.
 - **GPU**: each engine's load, VRAM, temperature and power, and the
@@ -257,7 +258,7 @@ who ran sudo.
 |---|---|
 | `ui.theme` | `"default"`: dark. `"light"` for light terminals, `"contrast"` for white on black with brighter colours |
 | `ui.background` | `"terminal"`: the terminal's own background, so a translucent terminal stays translucent. `"solid"` paints the theme's background |
-| `ui.cpu_view` | `"strip"`: a bar per CPU above the total. `"spread"`: median, p75 and busiest CPU over time. `"heatmap"`: every core over time. `c` cycles them |
+| `ui.cpu_view` | `"strip"`: a cell per core and the hottest core above the total. `"spread"`: median, p75 and busiest CPU over time. `"heatmap"`: every core over time. `c` cycles them |
 | `ui.mirror` | `"braille"`: how the network and disk graphs draw below their centre line. `"blocks"` needs a font with Unicode 13's upper eighth blocks; `"reverse"` needs `background = "solid"` |
 | `[detection]` | the built-in rules, Falco rule files, the IP and domain list, the hash list, and the allowlist |
 | `[geoip]` | a DB-IP Lite or GeoLite2 country database, for the country column |
@@ -403,7 +404,7 @@ isn't in kEye's: `sudo sysctl kernel.bpf_stats_enabled=1`, then
 - **More kernels in CI**: the smoke test runs on the runner's kernel only;
   a matrix of older and newer kernels in VMs would catch more.
 - **Other architectures**: releases are for x86_64 only.
-- **Exact hot-CPU attribution**: the process named beside a hot CPU comes
+- **Exact hot-core attribution**: the process named for a hot core comes
   from /proc's per-thread statistics, read only in hot seconds. An eBPF
   `sched_switch` probe would be exact, but runs on every context switch.
 - **Publishing the AUR packages**: the PKGBUILDs are in

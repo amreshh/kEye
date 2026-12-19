@@ -506,9 +506,10 @@ mod tests {
         assert!(!out.contains("BY PROTOCOL") && !out.contains("Short-lived") && !out.contains("Alerts"), "{out}");
         // The marks are explained in the table's title.
         assert!(out.contains("·  = 0") && out.contains("–  = no permission to read"), "{out}");
-        // A CPU is "cpu N", never "thr N" (the title counts "32 thr").
-        assert!(!(0..10).any(|d| out.contains(&format!("thr {d}"))), "{out}");
-        assert!(out.contains("hottest now cpu 5") && out.contains("[kworker/u8:2] 9123 · cpu 5"), "{out}");
+        // A core is "core N", never "cpu N" or "thr N" (the title counts
+        // "32 thr").
+        assert!(!(0..10).any(|d| out.contains(&format!("thr {d}")) || out.contains(&format!("cpu {d}"))), "{out}");
+        assert!(out.contains("[kworker/u8:2] · core 5"), "{out}");
     }
 
     #[test]
@@ -523,7 +524,9 @@ mod tests {
         app.paused = true;
         app.cursor = Some(10);
         let out = text(&frame_sized(&mut app, 200, 55));
-        assert!(out.contains("CPU @-10s") && out.contains("Memory @-10s") && out.contains("-10s · total"), "{out}");
+        assert!(out.contains("CPU @-10s") && out.contains("Memory @-10s"), "{out}");
+        // The core strip is that second; the hot strip names its hottest.
+        assert!(out.contains("▁ ▁  -10s") && out.lines().any(|l| l.contains("│ hot ") && !l.contains("peak")), "{out}");
     }
 
     #[test]
@@ -632,7 +635,9 @@ mod tests {
         let mut app = demo_app();
         app.snap.cpu.hot.push(Some(Hot { cpu: 5, pct: 97.0, pid: Some(6562), comm: "claude".into() }));
         let out = screen(&mut app, 200, 55);
-        assert!(out.contains("hottest now cpu 5  97% · claude (6562)"), "{out}");
+        // The hot strip names the peak's process and its physical core.
+        assert!(out.contains("hot peak 99% · claude · core 5"), "{out}");
+        assert!(!out.contains("cpu 5"), "{out}");
     }
 
     #[test]
