@@ -321,7 +321,7 @@ On the other screens (Esc goes back on each):
 | Doctor | `f` the Falco rules, running and skipped (`↑↓ PgUp PgDn` scroll) |
 | Flagged process | `←→` tab · `s` stop · `k` kill · `K` kill its tree · `a` allowlist · `e` export a report · `!` all alerts |
 | Security | `Tab` panel · `/` filter · `c` filter by container · `a` allowlist · `b` reset the baseline · `e` export the view |
-| Containers and sandboxes | `↑↓` select · `Enter` its processes · `p` Flatpak permissions · `f` filter the main screen to it · `s` sort |
+| Containers and sandboxes | `↑↓` select · `Enter` pick a process in its tree · `p` Flatpak permissions · `f` filter the main screen to it · `s` sort |
 | Flatpak permissions | `↑↓` select · `Enter` its processes · `y` copy the override command |
 | AI agents | `↑↓` select · `Enter` its process tree · `/` filter the timeline · `PgUp PgDn` scroll it · `a` allowlist · `e` export the session |
 

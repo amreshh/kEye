@@ -110,11 +110,24 @@ pub const SECURITY_KEYS: &[(&str, &str)] = &[
 pub const CONTAINER_KEYS: &[(&str, &str)] = &[
     ("Esc", "back"),
     ("↑↓", "select"),
-    ("Enter", "show its processes"),
+    ("Enter", "pick a process"),
     ("p", "flatpak permissions"),
     ("f", "filter main view to group"),
     ("s", "sort"),
     ("q", "quit"),
+];
+
+/// F1 on the containers screen: the keys, then what the table's marks mean.
+pub const CONTAINER_HELP: &[(&str, &str)] = &[
+    ("Esc", "back"),
+    ("↑↓", "select a group"),
+    ("Enter", "pick a process in its tree; Enter again opens it"),
+    ("p", "flatpak permissions (Flatpak apps only)"),
+    ("f", "filter the main view to the group"),
+    ("s", "sort"),
+    ("q", "quit"),
+    ("● ○", "a namespace of its own / the host's; a yellow ○ under net: it uses the host network"),
+    ("groups", "by namespace ids, and by the bwrap or containerd process above them"),
 ];
 
 pub const FLATPAK_KEYS: &[(&str, &str)] =
@@ -195,7 +208,6 @@ pub fn screen_areas(area: Rect) -> [Rect; 3] {
     Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(area)
 }
 
-/// Places `right` at the right edge of `area` and `left` in what remains.
 /// A header row less a column at each end: some terminals cut the last
 /// column, or draw a glyph wider than it measures, and the clock is there.
 fn padded(area: Rect) -> Rect {
@@ -205,6 +217,7 @@ fn padded(area: Rect) -> Rect {
     Rect { x: area.x + 1, width: area.width - 2, ..area }
 }
 
+/// Places `right` at the right edge of `area` and `left` in what remains.
 fn split_line(buf: &mut Buffer, area: Rect, left: Line, right: Line) {
     let rw = right.width() as u16;
     if rw < area.width {
@@ -357,6 +370,12 @@ pub fn header_sub(buf: &mut Buffer, area: Rect, app: &App, crumbs: Vec<Span<'_>>
 }
 
 pub fn footer(buf: &mut Buffer, area: Rect, app: &App, keys: &[(&str, &str)]) {
+    footer_with(buf, area, app, keys, |_| false);
+}
+
+/// The footer, with the keys `dimmed` names dim: they do nothing for what
+/// is selected.
+pub fn footer_with(buf: &mut Buffer, area: Rect, app: &App, keys: &[(&str, &str)], dimmed: impl Fn(&str) -> bool) {
     let t = &app.theme;
     buf.set_style(area, Style::new().bg(t.footer_bg));
     let line = if let Some(text) = &app.filter_edit {
@@ -382,8 +401,9 @@ pub fn footer(buf: &mut Buffer, area: Rect, app: &App, keys: &[(&str, &str)]) {
             if i > 0 {
                 spans.push(sp("  ", Style::new()));
             }
-            spans.push(sp(*k, t.fg(t.accent)));
-            spans.push(sp(format!(" {label}"), Style::new()));
+            let off = dimmed(k);
+            spans.push(sp(*k, if off { t.fg(t.dim) } else { t.fg(t.accent) }));
+            spans.push(sp(format!(" {label}"), if off { t.fg(t.dim) } else { Style::new() }));
         }
         Line::from(spans)
     };
@@ -404,7 +424,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App) {
         Screen::ProcessDetail(_) => ("process detail", DETAIL_KEYS.to_vec()),
         Screen::Flagged(_) => ("flagged process", FLAGGED_KEYS.to_vec()),
         Screen::Security => ("security", SECURITY_KEYS.to_vec()),
-        Screen::Containers => ("containers & sandboxes", CONTAINER_KEYS.to_vec()),
+        Screen::Containers => ("containers & sandboxes", CONTAINER_HELP.to_vec()),
         Screen::Flatpak => ("flatpak permissions", FLATPAK_KEYS.to_vec()),
         Screen::Agents => ("AI agents", AGENT_KEYS.to_vec()),
         Screen::Alerts => ("alerts", alerts::ALERTS_KEYS.to_vec()),
@@ -503,10 +523,15 @@ pub mod testing {
 
     /// The whole screen as text, one line per row.
     pub fn screen(app: &mut App, w: u16, h: u16) -> String {
+        let buf = buffer(app, w, h);
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect()
+    }
+
+    /// The drawn screen with its colours.
+    pub fn buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| super::draw(f, app)).unwrap();
-        let buf = term.backend().buffer();
-        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect()
+        term.backend().buffer().clone()
     }
 }
 
