@@ -4,6 +4,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
@@ -12,7 +13,7 @@ use super::feed::{self, Feed};
 use super::geoip::GeoIp;
 use crate::config::{self, Config};
 use crate::fmt;
-use crate::state::{Health, SourceRow};
+use crate::state::{FalcoRule, Health, SourceRow};
 
 /// One source: not configured, loaded, or failed.
 pub enum Slot<T> {
@@ -64,6 +65,8 @@ pub struct Intel {
     pub feed: Slot<Feed>,
     pub hashes: Slot<HashList>,
     pub geoip: Slot<GeoIp>,
+    /// Every Falco rule read, for the doctor screen's rule list.
+    pub falco_list: Arc<Vec<FalcoRule>>,
     /// When it was loaded.
     pub at: i64,
 }
@@ -77,6 +80,7 @@ impl Intel {
             let t = Instant::now();
             let set = falco::load(&d.falco.rules, &d.falco.disabled_rules);
             let path = d.falco.rules.join(", ");
+            out.falco_list = Arc::new(set.listing());
             out.falco = if set.files.is_empty() {
                 Slot::Failed { path, error: set.errors.first().cloned().unwrap_or_else(|| "no rule files".into()) }
             } else {

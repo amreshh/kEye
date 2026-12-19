@@ -171,6 +171,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
         Screen::Doctor => doctor::draw(buf, area, app),
+        Screen::FalcoRules => app.falco_scroll = doctor::draw_falco(buf, area, app),
         Screen::Security => security::draw(buf, area, app),
         Screen::Containers => containers::draw(buf, area, app),
         Screen::Flatpak => flatpak::draw(buf, area, app),
@@ -396,6 +397,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App) {
         Screen::Flatpak => ("flatpak permissions", FLATPAK_KEYS.to_vec()),
         Screen::Agents => ("AI agents", AGENT_KEYS.to_vec()),
         Screen::Alerts => ("alerts", alerts::ALERTS_KEYS.to_vec()),
+        Screen::FalcoRules => ("Falco rules", doctor::FALCO_KEYS.to_vec()),
     };
     let (mode, ebpf) = if app.is_demo() {
         ("demo: made-up data from the mockup".to_string(), None)

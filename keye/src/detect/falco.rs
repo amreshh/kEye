@@ -12,7 +12,7 @@ use super::allow::glob;
 use super::attack;
 use super::yaml::{self, Yaml};
 use crate::config;
-use crate::state::Severity;
+use crate::state::{FalcoRule, Severity};
 
 /// The events kEye can give a rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +183,8 @@ pub struct RuleSet {
     pub rules: Vec<Rule>,
     /// Rules not loaded, and why.
     pub skipped: Vec<(String, String)>,
+    /// The severity each skipped rule would have had, by name.
+    pub skipped_severity: HashMap<String, Severity>,
     /// Files read.
     pub files: Vec<PathBuf>,
     /// Files that could not be read or parsed.
@@ -194,6 +196,30 @@ impl RuleSet {
     pub fn by_kind(&self) -> (usize, usize, usize) {
         let n = |ks: &[Kind]| self.rules.iter().filter(|r| ks.iter().any(|k| r.applies_to(*k))).count();
         (n(&[Kind::Exec]), n(&[Kind::Open, Kind::Rename, Kind::Symlink]), n(&[Kind::Connect]))
+    }
+
+    /// Every rule read, for the doctor screen: those that run, in file
+    /// order, then those skipped, with the reason.
+    pub fn listing(&self) -> Vec<FalcoRule> {
+        let running = self.rules.iter().map(|r| {
+            let on: Vec<&str> = [
+                (&[Kind::Exec][..], "start"),
+                (&[Kind::Open, Kind::Rename, Kind::Symlink][..], "file"),
+                (&[Kind::Connect][..], "net"),
+            ]
+            .iter()
+            .filter(|(ks, _)| ks.iter().any(|k| r.applies_to(*k)))
+            .map(|(_, label)| *label)
+            .collect();
+            FalcoRule { name: r.name.clone(), severity: r.severity, on: on.join(","), skipped: None }
+        });
+        let skipped = self.skipped.iter().map(|(name, why)| FalcoRule {
+            name: name.clone(),
+            severity: self.skipped_severity.get(name).copied().unwrap_or(Severity::Low),
+            on: String::new(),
+            skipped: Some(why.clone()),
+        });
+        running.chain(skipped).collect()
     }
 }
 
@@ -444,6 +470,11 @@ impl Defs {
                 cond,
                 kinds,
             });
+        }
+        for (name, _) in &set.skipped {
+            if let Some(r) = self.rules.iter().find(|r| &r.name == name) {
+                set.skipped_severity.insert(name.clone(), severity(&r.priority));
+            }
         }
         set
     }
@@ -1067,6 +1098,20 @@ mod tests {
 
     fn ev(kind: Kind, f: &[(&'static str, &[&'static str])]) -> Ev {
         Ev(kind, f.iter().map(|(k, v)| (*k, v.to_vec())).collect())
+    }
+
+    #[test]
+    fn listing_runs_first_then_skipped_with_reasons() {
+        let set = from_text(RULES, &[]).unwrap();
+        let list = set.listing();
+        assert_eq!(list.len(), set.rules.len() + set.skipped.len());
+        let w = list.iter().find(|r| r.name == "Write below etc").unwrap();
+        assert_eq!((w.on.as_str(), w.severity, w.skipped.as_deref()), ("file", Severity::High, None));
+        let first_skipped = list.iter().position(|r| r.skipped.is_some()).unwrap();
+        assert!(list[first_skipped..].iter().all(|r| r.skipped.is_some()), "running rules come first");
+        let k = list.iter().find(|r| r.name == "Kubernetes thing").unwrap();
+        assert!(k.skipped.as_deref().unwrap().starts_with("uses k8s.ns.name"));
+        assert!(k.on.is_empty());
     }
 
     #[test]

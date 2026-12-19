@@ -13,10 +13,14 @@ use crate::app::App;
 use crate::caps;
 use crate::features::{self, FEATURES};
 use crate::fmt;
-use crate::state::{Health, Probes};
+use crate::state::{Health, Probes, Severity};
 use crate::theme::Theme;
 
-pub const DOCTOR_KEYS: &[(&str, &str)] = &[("Esc", "back"), ("R", "reload keye.toml"), ("q", "quit")];
+pub const DOCTOR_KEYS: &[(&str, &str)] =
+    &[("Esc", "back"), ("f", "Falco rules"), ("R", "reload keye.toml"), ("q", "quit")];
+
+pub const FALCO_KEYS: &[(&str, &str)] =
+    &[("Esc", "back"), ("↑↓ PgUp PgDn", "scroll"), ("R", "reload keye.toml"), ("q", "quit")];
 
 pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     let t = &app.theme;
@@ -211,4 +215,93 @@ fn sources(buf: &mut Buffer, area: Rect, app: &App) {
     }
     let l = Line::from(vec![sp("R", t.fg(t.accent)), sp(" reloads keye.toml and these files", t.fg(t.dim))]);
     put_row(buf, inner, y, &l);
+    if !s.falco_rules.is_empty() {
+        let l = Line::from(vec![
+            sp("f", t.fg(t.accent)),
+            sp(" lists every Falco rule, and why any is skipped", t.fg(t.dim)),
+        ]);
+        put_row(buf, inner, y + 1, &l);
+    }
+}
+
+/// The Falco rule list (D, then f): those that run, with their severity
+/// and what they run on, then those skipped, with why. Returns the first
+/// row shown, clamped, for the app to keep.
+pub fn draw_falco(buf: &mut Buffer, area: Rect, app: &App) -> usize {
+    let t = &app.theme;
+    let list = &app.snap.alerts.sources.falco_rules;
+    let [head, body, foot] = super::screen_areas(area);
+    let crumbs = vec![
+        sp(" › ", t.fg(t.dim)),
+        sp("Doctor", t.fg(t.dim)),
+        sp(" › ", t.fg(t.dim)),
+        sp("Falco rules", t.bold(t.fg)),
+    ];
+    let skipped = list.iter().filter(|r| r.skipped.is_some()).count();
+    let running = list.len() - skipped;
+    let counts = format!("{running} running · {skipped} skipped");
+    super::header_sub(buf, head, app, crumbs, vec![sp(counts.clone(), t.fg(t.dim))]);
+    let ttl = vec![sp("Falco rules", t.bold(t.accent)), sp(format!(" {counts}"), t.fg(t.dim))];
+    let inner = panel(buf, body, t, ttl, PanelKind::Focused);
+    super::footer(buf, foot, app, FALCO_KEYS);
+    if inner.height == 0 {
+        return 0;
+    }
+    if list.is_empty() {
+        let msg = "no Falco rules loaded: set detection.falco.rules in keye.toml; the doctor screen's falco row says what failed";
+        put_row(buf, inner, 0, &Line::from(sp(msg, t.fg(t.dim))));
+        return 0;
+    }
+
+    // Severity, what it runs on, then the name; a skipped rule's reason
+    // follows its name.
+    let width = inner.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let heading = |text: String| Line::from(sp(text, t.bold(t.fg)));
+    if running > 0 {
+        lines.push(heading(format!("running ({running})")));
+    }
+    for (i, r) in list.iter().enumerate() {
+        if r.skipped.is_some() && (i == 0 || list[i - 1].skipped.is_none()) {
+            if i > 0 {
+                lines.push(Line::default());
+            }
+            lines.push(heading(format!("skipped ({skipped})")));
+        }
+        let sev = match r.severity {
+            Severity::High => t.fg(t.red),
+            Severity::Med => t.fg(t.yellow),
+            _ => t.fg(t.dim),
+        };
+        let mut spans = vec![sp("  ", Style::new())];
+        match &r.skipped {
+            None => {
+                spans.push(sp("✓ ", t.fg(t.green)));
+                spans.push(sp(fmt::fit(r.severity.label(), 5), sev));
+                spans.push(sp(fmt::fit(&r.on, 16), t.fg(t.dim)));
+                spans.push(sp(fmt::fit(&r.name, width.saturating_sub(25)).trim_end().to_string(), Style::new()));
+            }
+            Some(why) => {
+                spans.push(sp("– ", t.fg(t.dim)));
+                spans.push(sp(fmt::fit(r.severity.label(), 5), t.fg(t.dim)));
+                let name = fmt::fit(&r.name, 50.min(width.saturating_sub(9)));
+                let room = width.saturating_sub(9 + fmt::width(&name));
+                spans.push(sp(name, Style::new()));
+                spans.push(sp(format!("  {}", fmt::fit(why, room.saturating_sub(2)).trim_end()), t.fg(t.dim)));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+
+    let room = inner.height as usize;
+    let first = app.falco_scroll.min(lines.len().saturating_sub(room));
+    for (row, line) in lines.iter().skip(first).take(room).enumerate() {
+        put_row(buf, inner, row as u16, line);
+    }
+    let below = lines.len().saturating_sub(first + room);
+    if below > 0 {
+        let more = Line::from(sp(format!("+{below} more · ↓"), t.fg(t.dim)));
+        put_row(buf, inner, inner.height - 1, &more);
+    }
+    first
 }
