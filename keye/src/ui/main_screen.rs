@@ -371,7 +371,7 @@ fn proc_line<'a>(
     for &(c, w) in cols {
         let (text, style) = match c {
             Col::Pid => (p.pid.to_string(), if quiet { dim } else { plain }),
-            Col::User => (p.user.clone(), if quiet { dim } else { plain }),
+            Col::User => (fmt::middle(&p.user, w), if quiet { dim } else { plain }),
             Col::Cpu => {
                 let style = if p.cpu >= 50.0 {
                     pick(t.orange)
@@ -402,8 +402,11 @@ fn proc_line<'a>(
         spans.push(sp(cell(&text, w, right), style));
         spans.push(sp(" ", plain));
     }
+    let me = p.pid == std::process::id();
     let cmd_style = if p.flagged {
         t.fg(t.red)
+    } else if me {
+        dim
     } else if p.cpu >= 50.0 {
         pick(t.bright)
     } else if quiet {
@@ -414,7 +417,8 @@ fn proc_line<'a>(
     if !prefix.is_empty() {
         spans.push(sp(prefix.to_string(), t.fg(t.border)));
     }
-    spans.push(sp(fmt::fit(&p.cmd, cmd_w.saturating_sub(fmt::width(prefix))), cmd_style));
+    let cmd = if me { format!("{} (self)", p.cmd) } else { p.cmd.clone() };
+    spans.push(sp(fmt::fit(&cmd, cmd_w.saturating_sub(fmt::width(prefix))), cmd_style));
     Line::from(spans)
 }
 

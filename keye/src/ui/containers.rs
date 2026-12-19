@@ -65,8 +65,8 @@ fn kind_style(t: &Theme, k: GroupKind) -> Style {
     match k {
         GroupKind::Docker | GroupKind::Podman | GroupKind::Kube | GroupKind::Nspawn | GroupKind::Lxc => t.fg(t.blue),
         GroupKind::Flatpak | GroupKind::Snap => t.fg(t.magenta),
-        GroupKind::Bwrap | GroupKind::Firejail => t.fg(t.accent),
-        GroupKind::Sandbox => t.fg(t.green),
+        // Green, yellow and red mean good, warning and alert; kinds keep off them.
+        GroupKind::Bwrap | GroupKind::Firejail | GroupKind::Sandbox => t.fg(t.accent),
         GroupKind::Host => t.fg(t.dim),
     }
 }
@@ -174,19 +174,20 @@ fn groups(buf: &mut Buffer, area: Rect, app: &App, view: &[usize], sel: usize) {
     let mut head =
         format!("{}{} {} {} {}", cell("KIND", 9, false), cell("NAME", name_w, false), "PROCS", " CPU%", "  RSS");
     if disk {
-        head.push_str(&format!("  {}", cell("DISK R/W /s", 13, false)));
+        head.push_str(&format!("  {}", cell("DISK/s", 8, true)));
     }
     if net {
-        head.push_str(&format!("  {}", cell("NET RX/TX /s", 13, false)));
+        head.push_str(&format!("  {}", cell("NET/s", 8, true)));
     }
     head.push_str("  ISOLATED NAMESPACES");
     put_row(buf, inner, 0, &Line::from(sp(head, t.fg(t.dim))));
     let note_rows = if inner.height as usize >= view.len() + 3 { 2 } else { 0 };
     let rows = (inner.height as usize).saturating_sub(1 + note_rows);
     let scroll = if sel >= rows { sel + 1 - rows } else { 0 };
-    let pair = |a: Option<f64>, b: Option<f64>| match (a, b) {
-        (None, None) => "–".to_string(),
-        (a, b) => format!("{}/{}", fmt::bytes(a.unwrap_or(0.0)), fmt::bytes(b.unwrap_or(0.0))),
+    // One total per resource; the selected group's panel splits it.
+    let total = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
     };
     for (r, &i) in view.iter().skip(scroll).take(rows).enumerate() {
         let g = &c.groups[i];
@@ -197,16 +198,16 @@ fn groups(buf: &mut Buffer, area: Rect, app: &App, view: &[usize], sel: usize) {
         }
         let mut text = format!(
             "{} {} {} {}",
-            cell(&g.display(), name_w, false),
+            cell(&fmt::middle(&g.display(), name_w), name_w, false),
             cell(&g.procs.to_string(), 5, true),
             cell(&format!("{:.1}", g.cpu), 5, true),
             cell(&fmt::size(g.rss), 5, true),
         );
         if disk {
-            text.push_str(&format!("  {}", cell(&pair(g.read_bps, g.write_bps), 13, false)));
+            text.push_str(&format!("  {}", cell(&fmt::rate_cell(total(g.read_bps, g.write_bps)), 8, true)));
         }
         if net {
-            text.push_str(&format!("  {}", cell(&pair(g.rx_bps, g.tx_bps), 13, false)));
+            text.push_str(&format!("  {}", cell(&fmt::rate_cell(total(g.rx_bps, g.tx_bps)), 8, true)));
         }
         text.push_str("  ");
         let base = if selected { Style::new().fg(t.sel_fg) } else { Style::new() };
@@ -290,6 +291,13 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
         sp("disk ", dim),
         sp(spark(tail(sw).map(|h| h.2 as f32 / io_max), sw), t.fg(t.blue)),
         sp(format!("  {}", fmt::rate(io_now)), Style::new()),
+        sp(
+            match (g.read_bps, g.write_bps) {
+                (None, None) => String::new(),
+                (r, w) => format!(" · read {} write {}", fmt::rate(r.unwrap_or(0.0)), fmt::rate(w.unwrap_or(0.0))),
+            },
+            dim,
+        ),
     ]));
     lines.push(Line::from(net_line(t, g)));
     lines.push(Line::from(""));

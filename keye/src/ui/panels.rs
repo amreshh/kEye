@@ -21,7 +21,7 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// Columns left of the memory graph for its scale: `32G `.
 const MEM_GUTTER: u16 = 4;
 /// Columns left of the mirrored graphs for their scale: `64MB `.
-const MIRROR_GUTTER: u16 = 6;
+const MIRROR_GUTTER: u16 = 8;
 /// The mirrored graphs' log units: what starts to register.
 const NET_UNIT: f64 = 1024.0;
 const DISK_UNIT: f64 = 4.0 * 1024.0;
@@ -480,7 +480,7 @@ fn mirror(buf: &mut Buffer, left: Rect, app: &App, win: &Window, up: &Series, do
     .render(buf, plot, |s, r, rows| t.shade(s, r, rows));
     cursor_stripe(buf, plot, t, win);
     // The scale: its top at both ends, zero at the centre line.
-    let label = fmt::scale_label(top);
+    let label = fmt::scale_rate_label(top);
     let up_rows = Mirror::up_rows(plot.height);
     let g = MIRROR_GUTTER as usize - 1;
     for (row, text) in [(0, label.as_str()), (up_rows - 1, "0"), (plot.height - 1, label.as_str())] {

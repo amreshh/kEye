@@ -55,6 +55,21 @@ pub fn size(n: u64) -> String {
     format!("{v}{}", ["B", "K", "M", "G", "T"][unit])
 }
 
+/// A rate in a table cell: `·` when it is zero, `–` when kEye can't read
+/// it (no permission, no eBPF), else `1.1 MB`. The column header says `/s`.
+pub fn rate_cell(bps: Option<f64>) -> String {
+    match bps {
+        None => "–".into(),
+        Some(b) if b < 0.5 => "·".into(),
+        Some(b) => bytes(b),
+    }
+}
+
+/// A rate graph's scale: `64KB/s`, `1MB/s`.
+pub fn scale_rate_label(n: f64) -> String {
+    format!("{}/s", scale_label(n))
+}
+
 /// A scale's top: `64KB`, `1MB`, `64MB`, for the label of a graph whose
 /// scale is a power of two.
 pub fn scale_label(n: f64) -> String {
@@ -308,6 +323,35 @@ pub fn elide(s: &str, w: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// A short name cut in the middle to `w` columns, where its end tells
+/// names apart: `systemd-resolve` → `sys…olve`. Not padded.
+pub fn middle(s: &str, w: usize) -> String {
+    if width(s) <= w {
+        return s.to_string();
+    }
+    if w < 4 {
+        return fit(s, w).trim_end().to_string();
+    }
+    let head_w = (w - 1) / 2;
+    let tail_w = w - 1 - head_w;
+    let mut head = String::new();
+    for c in s.chars() {
+        if width(&head) + c.width().unwrap_or(0) > head_w {
+            break;
+        }
+        head.push(c);
+    }
+    let mut tail: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        if tail.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>() + c.width().unwrap_or(0) > tail_w {
+            break;
+        }
+        tail.push(c);
+    }
+    tail.reverse();
+    format!("{head}…{}", tail.into_iter().collect::<String>())
+}
+
 /// `s` broken at spaces into lines of at most `w` columns; a word longer
 /// than a line is cut.
 pub fn wrap(s: &str, w: usize) -> Vec<String> {
@@ -421,6 +465,25 @@ pub fn spread(left: &str, mid: &str, right: &str, w: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_cells_tell_zero_from_unknown() {
+        assert_eq!(rate_cell(None), "–");
+        assert_eq!(rate_cell(Some(0.0)), "·");
+        assert_eq!(rate_cell(Some(0.4)), "·");
+        assert_eq!(rate_cell(Some(731.0)), bytes(731.0));
+        assert_eq!(scale_rate_label(32.0 * 1024.0 * 1024.0), "32MB/s");
+    }
+
+    #[test]
+    fn middle_keeps_both_ends() {
+        assert_eq!(middle("systemd-resolve", 8), "sys…olve");
+        assert_eq!(width(&middle("systemd-resolve", 8)), 8);
+        assert_eq!(middle("root", 8), "root");
+        assert_eq!(middle("postgres", 8), "postgres");
+        assert_eq!(middle("abcdefgh", 3), "ab…");
+        assert_eq!(middle("uosserver-daemon", 12), "uosse…daemon");
+    }
 
     #[test]
     fn json_strings_are_escaped() {
