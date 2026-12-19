@@ -1835,7 +1835,8 @@ impl Engine {
             }
             Status::Error(e) => (self.config_path.clone(), format!("error: {e}"), Health::Error, None),
         };
-        Sources { config, config_note, config_health, rows, hint }
+        let falco_rules = if self.enabled { self.intel.falco_list.clone() } else { Default::default() };
+        Sources { config, config_note, config_health, rows, hint, falco_rules }
     }
 
     /// The flagged process detail for `pid`.

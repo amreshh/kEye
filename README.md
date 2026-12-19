@@ -36,8 +36,6 @@
 - [Access and permissions](#access-and-permissions)
 - [Checking the eBPF side](#checking-the-ebpf-side)
 - [Its own cost](#its-own-cost)
-- [How it works](#how-it-works)
-- [Development](#development)
 - [Not done yet](#not-done-yet)
 - [License](#license)
 
@@ -45,11 +43,12 @@
 
 ### The main screen
 
-- **CPU**: a bar per logical CPU, grouped by L3 cache (AMD CCDs) or into
-  P- and E-cores; the machine's user, system and iowait time over the last
-  minute; and where one CPU ran hot while the rest did not, a dash with the
-  process that did it (`yes 4242 · cpu 5`). `c` switches to the spread
-  across CPUs (median, p75, busiest) or a heatmap of every core.
+- **CPU**: a cell per physical core (the busier of its threads), grouped
+  by L3 cache (AMD CCDs) or into P- and E-cores; a strip of the hottest
+  core each second, with the peak and the process that ran it
+  (`peak 99% · yes · core 5`); and the machine's user, system and iowait
+  time over the last minute. `c` switches to the spread across CPUs
+  (median, p75, busiest) or a heatmap of every core.
 - **Memory** and swap: used, cache and free, their history, and the
   programs using the most.
 - **GPU**: each engine's load, VRAM, temperature and power, and the
@@ -101,7 +100,8 @@ what to change.
 
 Every alert says what raised it and why, with its MITRE ATT&CK technique.
 kEye never downloads anything: rule files and lists are files you fetched
-yourself, and without them it runs on its built-in rules.
+yourself ([Files to download](#files-to-download)), and without them it
+runs on its built-in rules.
 
 - **Built-in rules**: programs run from `/tmp`, a deleted file or memory,
   fake kernel-thread names, shells started by services or wired to a
@@ -111,8 +111,8 @@ yourself, and without them it runs on its built-in rules.
   denials, privileged containers, the Docker socket inside a container,
   and sandbox escapes.
 - **Falco rules**: the ones that work on program starts, file writes and
-  new connections, from files you point it at; the doctor screen says why
-  any other was skipped.
+  new connections, from files you point it at; the doctor screen (`D`,
+  then `f`) lists them and says why any other was skipped.
 - **Threat lists**: IPs, networks and domains (ThreatFox's CSV, or one per
   line) checked against connections and DNS answers, and SHA-256 hashes
   checked against each new binary.
@@ -164,7 +164,8 @@ panels that sit side by side stack, and the focused one gets the room.
   payloads are encrypted, so kEye shows counts and bytes only.
 - **Doctor** (`D`): what kEye can see on this system, and why not: eBPF
   programs, BTF, capabilities, rule files, lists, and what each missing
-  piece leaves out.
+  piece leaves out. `f` lists every Falco rule read: those that run, with
+  their severity and what they run on, and those skipped, with why.
 
 kEye is observe-only: it never blocks, kills or changes anything on its
 own. Kill, stop and renice happen on a key press, after a confirmation.
@@ -214,7 +215,8 @@ cargo xtask build --release    # the eBPF programs, then kEye: target/release/ke
 With rustup, `rustup component add rust-src` adds the library source.
 bpf-linker's LLVM must be at least as new as your `rustc`'s (`rustc -vV`
 shows it). A plain `cargo build --release` needs neither and builds the
-/proc-only version.
+/proc-only version. Tests and the other checks are in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 Loading eBPF programs needs privileges. Run kEye with sudo, or give the
 binary the capabilities it needs once and run it as yourself:
@@ -256,7 +258,7 @@ who ran sudo.
 |---|---|
 | `ui.theme` | `"default"`: dark. `"light"` for light terminals, `"contrast"` for white on black with brighter colours |
 | `ui.background` | `"terminal"`: the terminal's own background, so a translucent terminal stays translucent. `"solid"` paints the theme's background |
-| `ui.cpu_view` | `"strip"`: a bar per CPU above the total. `"spread"`: median, p75 and busiest CPU over time. `"heatmap"`: every core over time. `c` cycles them |
+| `ui.cpu_view` | `"strip"`: a cell per core and the hottest core above the total. `"spread"`: median, p75 and busiest CPU over time. `"heatmap"`: every core over time. `c` cycles them |
 | `ui.mirror` | `"braille"`: how the network and disk graphs draw below their centre line. `"blocks"` needs a font with Unicode 13's upper eighth blocks; `"reverse"` needs `background = "solid"` |
 | `[detection]` | the built-in rules, Falco rule files, the IP and domain list, the hash list, and the allowlist |
 | `[geoip]` | a DB-IP Lite or GeoLite2 country database, for the country column |
@@ -267,6 +269,22 @@ who ran sudo.
 
 kEye keeps its state in `~/.local/state/keye`: the baseline, the Flatpak
 apps' use of their permissions, and saved reports.
+
+### Files to download
+
+kEye never downloads anything. Each of these is off until you fetch its
+file and set its path; `D` shows whether it loaded.
+
+| Setting | What it adds | Where to get it |
+|---|---|---|
+| `detection.falco.rules` | Falco rules on program starts, file writes and new connections | `rules/falco_rules.yaml` (and, noisier, `falco-incubating_rules.yaml`) from a [falcosecurity/rules](https://github.com/falcosecurity/rules/releases) release |
+| `detection.ip_feed.path` | alerts on connections and DNS answers to known-bad IPs and domains, and on binaries with known-bad SHA-256s | [ThreatFox](https://threatfox.abuse.ch/export/) CSV export (`full.csv.zip`, unzipped); needs a free abuse.ch Auth-Key |
+| `detection.hash.path` | alerts on new binaries whose SHA-256 is known malware | [MalwareBazaar](https://bazaar.abuse.ch/export/) export; needs a free abuse.ch Auth-Key |
+| `geoip.path` | the country column, and alerts on a first-time country | [DB-IP IP to Country Lite](https://db-ip.com/db/download/ip-to-country-lite) MMDB (gunzipped), or MaxMind GeoLite2 Country (free account) |
+
+The lists go stale: refetch them regularly. Set
+`detection.ip_feed.warn_if_older_than` to be told when the ThreatFox file
+is old.
 
 ## Keys
 
@@ -301,9 +319,10 @@ On the other screens (Esc goes back on each):
 |---|---|
 | Process detail | `←→` tab · `Tab` panel · `t` threads · `c` follow a child · `p` pause · `k` kill · `r` renice |
 | Alerts | `↑↓` select · `Enter` the flagged process · `a` allowlist |
+| Doctor | `f` the Falco rules, running and skipped (`↑↓ PgUp PgDn` scroll) |
 | Flagged process | `←→` tab · `s` stop · `k` kill · `K` kill its tree · `a` allowlist · `e` export a report · `!` all alerts |
 | Security | `Tab` panel · `/` filter · `c` filter by container · `a` allowlist · `b` reset the baseline · `e` export the view |
-| Containers and sandboxes | `↑↓` select · `Enter` its processes · `p` Flatpak permissions · `f` filter the main screen to it · `s` sort |
+| Containers and sandboxes | `↑↓` select · `Enter` pick a process in its tree · `p` Flatpak permissions · `f` filter the main screen to it · `s` sort |
 | Flatpak permissions | `↑↓` select · `Enter` its processes · `y` copy the override command |
 | AI agents | `↑↓` select · `Enter` its process tree · `/` filter the timeline · `PgUp PgDn` scroll it · `a` allowlist · `e` export the session |
 
@@ -380,77 +399,12 @@ programs run in the kernel, in the processes they watch, so their time
 isn't in kEye's: `sudo sysctl kernel.bpf_stats_enabled=1`, then
 `sudo bpftool prog show`, shows it.
 
-## How it works
-
-```
- kernel                                      kEye
- ──────                                      ────
- process exec and exit ───────┐
- file opens, renames, links ──┤
- ptrace, credential changes ──┼─ eBPF programs ── ring buffer: events ──┐
- TCP and UDP sends, receives ─┤  (tp_btf, lsm, fentry,                  ├─ every refresh: /proc and
- connection state changes ────┤   fexit, cgroup_skb)  maps: counters, ──┤  sysfs, then the eBPF maps,
- packets' first bytes ────────┤                       histograms        │  then the detection engine
- block requests ──────────────┘                                         │            │
- /proc, /sys, the journal's files ──────────────────────────────────────┘            ▼
-                                                                         the screens (ratatui)
-```
-
-```
-keye/           the terminal UI and the collectors
-  src/sys/      /proc and sysfs: CPU, memory, GPU, network, disks, processes, sandboxes
-  src/flows/    connections: protocols, TLS server names, DNS
-  src/detect/   detection: rules, Falco rules, lists, baseline, logins, Flatpak, AI agents
-  src/bpf.rs    loads the eBPF programs and turns their records into the panels' data
-  src/btf.rs    reads the kernel's BTF for the struct offsets the programs need
-  src/ui/       the screens
-keye-ebpf/      the eBPF programs (a workspace of their own, for the BPF target)
-keye-common/    the record types the programs and userspace share
-xtask/          build tasks: cargo xtask help
-packaging/      the Debian package and the AUR PKGBUILDs
-```
-
-Design notes:
-
-- **One binary for every kernel.** The programs read kernel structs at
-  offsets that differ between kernel versions. kEye reads them from the
-  running kernel's BTF at startup and patches them into the programs
-  before loading, so one build works across kernels.
-- **Nothing between two refreshes is lost.** Exec and exit events come
-  through a ring buffer, so a process that lives for 3 ms is still caught.
-  Byte counts and latencies add up in kernel maps and are read once per
-  refresh.
-- **Cheap.** The programs only count and copy small fixed-size records,
-  and the file hooks report only writes to watched places and what AI
-  agents open. /proc is read once per refresh, through
-  file handles kept open. On a 32-core desktop with about 650 tasks, kEye
-  uses well under 1% of one CPU and about 10 MB of memory.
-- **Each program on its own.** One that can't attach (an older kernel, a
-  missing hook) leaves the rest working.
-- **Offline.** kEye never downloads anything: rule files, lists and the
-  GeoIP database are files you fetched yourself.
-
-## Development
-
-```sh
-cargo test --workspace                  # unit tests
-cargo xtask build                       # debug build with the eBPF programs
-cargo xtask run --sudo -- --check       # build, load them, run the self-test
-cargo fmt --all && (cd keye-ebpf && cargo fmt)   # formatting, as CI checks it
-cargo llvm-cov -p keye -p keye-common --open      # coverage, as in a pull request's comment
-```
-
-The coverage needs [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov)
-and `llvm-tools-preview`. CI and the release process are described at the
-top of [`.github/workflows/ci.yaml`](.github/workflows/ci.yaml), and the
-packages in [`packaging/README.md`](packaging/README.md).
-
 ## Not done yet
 
 - **More kernels in CI**: the smoke test runs on the runner's kernel only;
   a matrix of older and newer kernels in VMs would catch more.
 - **Other architectures**: releases are for x86_64 only.
-- **Exact hot-CPU attribution**: the process named beside a hot CPU comes
+- **Exact hot-core attribution**: the process named for a hot core comes
   from /proc's per-thread statistics, read only in hot seconds. An eBPF
   `sched_switch` probe would be exact, but runs on every context switch.
 - **Publishing the AUR packages**: the PKGBUILDs are in

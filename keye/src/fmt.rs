@@ -55,6 +55,21 @@ pub fn size(n: u64) -> String {
     format!("{v}{}", ["B", "K", "M", "G", "T"][unit])
 }
 
+/// A rate in a table cell: `·` when it is zero, `–` when kEye can't read
+/// it (no permission, no eBPF), else `1.1 MB`. The column header says `/s`.
+pub fn rate_cell(bps: Option<f64>) -> String {
+    match bps {
+        None => "–".into(),
+        Some(b) if b < 0.5 => "·".into(),
+        Some(b) => bytes(b),
+    }
+}
+
+/// A rate graph's scale: `64KB/s`, `1MB/s`.
+pub fn scale_rate_label(n: f64) -> String {
+    format!("{}/s", scale_label(n))
+}
+
 /// A scale's top: `64KB`, `1MB`, `64MB`, for the label of a graph whose
 /// scale is a power of two.
 pub fn scale_label(n: f64) -> String {
@@ -308,6 +323,53 @@ pub fn elide(s: &str, w: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// A process's name for a label: without the hash cargo appends to test
+/// and build binaries (`keye-76d74108a6` → `keye`), and `(self)` after
+/// kEye's own.
+pub fn proc_label(comm: &str, pid: Option<u32>) -> String {
+    let name = match comm.rsplit_once('-') {
+        Some((base, hash))
+            if !base.is_empty()
+                && (8..=16).contains(&hash.len())
+                && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && hash.bytes().any(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => comm,
+    };
+    if pid == Some(std::process::id()) { format!("{name} (self)") } else { name.to_string() }
+}
+
+/// A short name cut in the middle to `w` columns, where its end tells
+/// names apart: `systemd-resolve` → `sys…olve`. Not padded.
+pub fn middle(s: &str, w: usize) -> String {
+    if width(s) <= w {
+        return s.to_string();
+    }
+    if w < 4 {
+        return fit(s, w).trim_end().to_string();
+    }
+    let head_w = (w - 1) / 2;
+    let tail_w = w - 1 - head_w;
+    let mut head = String::new();
+    for c in s.chars() {
+        if width(&head) + c.width().unwrap_or(0) > head_w {
+            break;
+        }
+        head.push(c);
+    }
+    let mut tail: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        if tail.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>() + c.width().unwrap_or(0) > tail_w {
+            break;
+        }
+        tail.push(c);
+    }
+    tail.reverse();
+    format!("{head}…{}", tail.into_iter().collect::<String>())
+}
+
 /// `s` broken at spaces into lines of at most `w` columns; a word longer
 /// than a line is cut.
 pub fn wrap(s: &str, w: usize) -> Vec<String> {
@@ -421,6 +483,35 @@ pub fn spread(left: &str, mid: &str, right: &str, w: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_cells_tell_zero_from_unknown() {
+        assert_eq!(rate_cell(None), "–");
+        assert_eq!(rate_cell(Some(0.0)), "·");
+        assert_eq!(rate_cell(Some(0.4)), "·");
+        assert_eq!(rate_cell(Some(731.0)), bytes(731.0));
+        assert_eq!(scale_rate_label(32.0 * 1024.0 * 1024.0), "32MB/s");
+    }
+
+    #[test]
+    fn proc_labels_drop_cargo_hashes() {
+        assert_eq!(proc_label("keye-76d74108a6", Some(1)), "keye");
+        assert_eq!(proc_label("keye-76d74108a6b2c3d4", None), "keye");
+        assert_eq!(proc_label("systemd-resolve", None), "systemd-resolve");
+        // Hex-looking words without a digit are names, not hashes.
+        assert_eq!(proc_label("x-deadbeef", None), "x-deadbeef");
+        assert_eq!(proc_label("cargo", Some(std::process::id())), "cargo (self)");
+    }
+
+    #[test]
+    fn middle_keeps_both_ends() {
+        assert_eq!(middle("systemd-resolve", 8), "sys…olve");
+        assert_eq!(width(&middle("systemd-resolve", 8)), 8);
+        assert_eq!(middle("root", 8), "root");
+        assert_eq!(middle("postgres", 8), "postgres");
+        assert_eq!(middle("abcdefgh", 3), "ab…");
+        assert_eq!(middle("uosserver-daemon", 12), "uosse…daemon");
+    }
 
     #[test]
     fn json_strings_are_escaped() {

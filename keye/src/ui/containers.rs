@@ -65,39 +65,55 @@ fn kind_style(t: &Theme, k: GroupKind) -> Style {
     match k {
         GroupKind::Docker | GroupKind::Podman | GroupKind::Kube | GroupKind::Nspawn | GroupKind::Lxc => t.fg(t.blue),
         GroupKind::Flatpak | GroupKind::Snap => t.fg(t.magenta),
-        GroupKind::Bwrap | GroupKind::Firejail => t.fg(t.accent),
-        GroupKind::Sandbox => t.fg(t.green),
+        // Green, yellow and red mean good, warning and alert; kinds keep off them.
+        GroupKind::Bwrap | GroupKind::Firejail | GroupKind::Sandbox => t.fg(t.accent),
         GroupKind::Host => t.fg(t.dim),
     }
 }
 
-/// The ISOLATED NAMESPACES cell: the namespaces, `net shared` when the
-/// network is the host's, or what went wrong.
+/// The namespace grid's header: a column per namespace, in [`NS`]'s order.
+const GRID_HEAD: [&str; 7] = [" pid", " net", " mnt", " usr", " ipc", " uts", "  cg"];
+/// Its width.
+const GRID_W: usize = 28;
+
+/// A group's namespace grid: `●` its own, `○` the host's (yellow for the
+/// network, which is today's warning), then what went wrong, if anything.
 fn isolation<'a>(t: &Theme, g: &Group) -> Vec<Span<'a>> {
-    if let Some(a) = &g.alert {
-        return vec![sp(a.clone(), t.fg(t.red))];
-    }
-    if g.kind == GroupKind::Host {
-        return vec![sp("-", t.fg(t.dim))];
-    }
-    let Some(iso) = g.isolated else { return vec![sp("? needs root to read", t.fg(t.dim))] };
-    let names: Vec<&str> = NS.iter().enumerate().filter(|&(k, _)| iso[k]).map(|(_, n)| *n).collect();
     let mut out = Vec::new();
-    if names.is_empty() {
-        out.push(sp("none", t.fg(t.yellow)));
-    } else if iso[NET] {
-        out.push(sp(names.join(" "), t.fg(t.green)));
-    } else {
-        out.push(sp(names.join(" "), t.fg(t.green)));
-        out.push(sp(" · net shared", t.fg(t.yellow)));
+    if g.kind != GroupKind::Host {
+        match g.isolated {
+            Some(iso) => {
+                for (k, own) in iso.iter().enumerate() {
+                    let (glyph, style) = match (own, k) {
+                        (true, _) => ("●", t.fg(t.green)),
+                        (false, NET) => ("○", t.fg(t.yellow)),
+                        (false, _) => ("○", t.fg(t.dim)),
+                    };
+                    out.push(sp(format!("  {glyph} "), style));
+                }
+            }
+            None => out.push(sp(fmt::fit("   ? another user's: needs root", GRID_W), t.fg(t.dim))),
+        }
+    }
+    if let Some(a) = &g.alert {
+        let a = a.trim_start_matches(['⚠', ' ']);
+        out.push(sp(format!("  ⚠ {a}"), t.fg(t.red)));
     }
     out
+}
+
+/// The kind a header count names (`docker` in `docker 3`).
+fn kind_named(label: &str) -> Option<GroupKind> {
+    use GroupKind::*;
+    [Docker, Podman, Kube, Nspawn, Lxc, Flatpak, Snap, Bwrap, Firejail, Sandbox, Host]
+        .into_iter()
+        .find(|k| k.label() == label)
 }
 
 fn sort_label(s: GroupSort) -> &'static str {
     match s {
         GroupSort::Cpu => "CPU%",
-        GroupSort::Mem => "MEM",
+        GroupSort::Mem => "RSS",
         GroupSort::Procs => "PROCS",
         GroupSort::Disk => "DISK",
         GroupSort::Net => "NET",
@@ -112,13 +128,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     let c = &app.snap.containers;
     let mut crumbs = vec![sp(" › ", dim), sp("Containers & sandboxes", t.bold(t.fg))];
     for s in c.summary() {
-        // `docker 3`: the kind dim, the count plain.
+        // `docker 3`: the kind in its table colour, so the header is the
+        // table's legend; the count plain.
         let (kind, rest) = s.split_once(' ').unwrap_or((&s, ""));
-        crumbs.push(sp(format!("  {kind} "), dim));
+        crumbs.push(sp("  ", dim));
+        crumbs.push(sp(format!("{kind} "), kind_named(kind).map_or(dim, |k| kind_style(t, k))));
         let (n, extra) = rest.split_once(' ').unwrap_or((rest, ""));
         crumbs.push(sp(n.to_string(), Style::new()));
         if !extra.is_empty() {
-            crumbs.push(sp(format!(" {extra}"), dim));
+            crumbs.push(sp(format!(" {extra}"), kind_style(t, GroupKind::Flatpak)));
         }
     }
     if c.groups.iter().all(|g| g.kind == GroupKind::Host) {
@@ -135,100 +153,157 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         };
         crumbs.push(sp(text, t.fg(t.red)));
     }
-    let right = vec![sp("grouped by namespace ids + bwrap/containerd parent", dim)];
-    super::header_sub(buf, header, app, crumbs, right);
-    let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
+    super::header_sub(buf, header, app, crumbs, Vec::new());
     let view = app.ctr_view();
     let sel = app.ctr_index(&view);
 
-    // The groups, then the selected one beside the alerts.
-    let want = view.len() as u16 + 5;
+    // The groups (a header, a row each, a rule over the host's), then the
+    // selected one beside the alerts.
+    let want = view.len() as u16 + 4;
     let top_h = want.min(body.height * 55 / 100).max(6.min(body.height));
     let top = Rect { height: top_h, ..body };
-    let low = Rect { y: body.y + top_h + 1, height: body.height.saturating_sub(top_h + 1), ..body };
+    let low = Rect { y: body.y + top_h, height: body.height.saturating_sub(top_h), ..body };
     groups(buf, top, app, &view, sel);
     if low.height >= 3 {
-        let [left, right] = grid(low, &[7, 5], 1)[..] else { return };
-        if let Some(&i) = view.get(sel) {
-            selected(buf, left, app, &c.groups[i]);
+        let group = view.get(sel).map(|&i| &c.groups[i]);
+        if c.alerts.is_empty() {
+            // Nothing to show: one line, and the group gets the width.
+            let detail = Rect { height: low.height - 1, ..low };
+            if let Some(g) = group {
+                selected(buf, detail, app, g);
+            }
+            let l = Line::from(vec![
+                sp(" ✓ no isolation alerts", t.fg(t.green)),
+                sp(
+                    " · checks: setns/unshare out of a sandbox, traffic from a net-isolated one, Flatpak overrides",
+                    dim,
+                ),
+            ]);
+            put_row(buf, Rect { y: low.y + low.height - 1, height: 1, ..low }, 0, &l);
+        } else {
+            let [left, right] = grid(low, &[7, 5], 1)[..] else { return };
+            if let Some(g) = group {
+                selected(buf, left, app, g);
+            }
+            alerts(buf, right, app);
         }
-        alerts(buf, right, app);
     }
-    super::footer(buf, footer, app, super::CONTAINER_KEYS);
+    let flatpak = view.get(sel).is_some_and(|&i| c.groups[i].kind == GroupKind::Flatpak);
+    super::footer_with(buf, footer, app, super::CONTAINER_KEYS, |k| k == "p" && !flatpak);
 }
 
 fn groups(buf: &mut Buffer, area: Rect, app: &App, view: &[usize], sel: usize) {
     let t = &app.theme;
     let c = &app.snap.containers;
-    let ttl = title(t, "Groups", format!("sort: {} {}", sort_label(app.ctr_sort), app.ctr_sort.arrow()));
+    let dim = t.fg(t.dim);
+    let mut ttl = title(t, "Groups", format!("sort: {} {}", sort_label(app.ctr_sort), app.ctr_sort.arrow()));
+    if !c.all_read {
+        ttl.push(sp(" · ? = another user's: needs root", dim));
+    }
     let kind = if app.ctr_proc.is_none() { PanelKind::Focused } else { PanelKind::Normal };
     let inner = panel(buf, area, t, ttl, kind);
     if inner.height == 0 {
         return;
     }
     let w = inner.width as usize;
-    // Columns that fit: the namespaces need room, so the rates go first.
-    let net = w >= 104;
-    let disk = w >= 88;
-    let name_w = 23 + w.saturating_sub(120).min(10);
+    // KIND NAME PROCS CPU% RSS, the rates when they fit, then the grid;
+    // the name takes what is left.
+    let fixed = 9 + 1 + 5 + 1 + 5 + 1 + 5 + 2 + GRID_W;
+    let disk = w >= fixed + 10 + 20;
+    let net = w >= fixed + 20 + 20;
+    let rates = if net {
+        20
+    } else if disk {
+        10
+    } else {
+        0
+    };
+    let name_w = w.saturating_sub(fixed + rates).clamp(12, 36);
     let mut head =
-        format!("{}{} {} {} {}", cell("KIND", 9, false), cell("NAME", name_w, false), "PROCS", " CPU%", "  MEM");
+        format!("{}{} {} {} {}", cell("KIND", 9, false), cell("NAME", name_w, false), "PROCS", " CPU%", "  RSS");
     if disk {
-        head.push_str(&format!("  {}", cell("DISK R/W /s", 13, false)));
+        head.push_str(&format!("  {}", cell("DISK/s", 8, true)));
     }
     if net {
-        head.push_str(&format!("  {}", cell("NET RX/TX /s", 13, false)));
+        head.push_str(&format!("  {}", cell("NET/s", 8, true)));
     }
-    head.push_str("  ISOLATED NAMESPACES");
-    put_row(buf, inner, 0, &Line::from(sp(head, t.fg(t.dim))));
-    let note_rows = if inner.height as usize >= view.len() + 3 { 2 } else { 0 };
-    let rows = (inner.height as usize).saturating_sub(1 + note_rows);
-    let scroll = if sel >= rows { sel + 1 - rows } else { 0 };
-    let pair = |a: Option<f64>, b: Option<f64>| match (a, b) {
-        (None, None) => "–".to_string(),
-        (a, b) => format!("{}/{}", fmt::bytes(a.unwrap_or(0.0)), fmt::bytes(b.unwrap_or(0.0))),
+    head.push_str("  ");
+    head.push_str(&GRID_HEAD.concat());
+    put_row(buf, inner, 0, &Line::from(sp(head, dim)));
+
+    // One total per resource; the selected group's panel splits it.
+    let total = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
     };
-    for (r, &i) in view.iter().skip(scroll).take(rows).enumerate() {
-        let g = &c.groups[i];
-        let row = 1 + r as u16;
-        let selected = scroll + r == sel;
+    let draw_row = |buf: &mut Buffer, row: u16, pos: usize| {
+        let g = &c.groups[view[pos]];
+        let selected = pos == sel;
         if selected {
             fill_row(buf, inner, row, t.sel_bg);
         }
-        let mut text = format!(
-            "{} {} {} {}",
-            cell(&g.display(), name_w, false),
-            cell(&g.procs.to_string(), 5, true),
-            cell(&format!("{:.1}", g.cpu), 5, true),
-            cell(&fmt::size(g.rss), 5, true),
-        );
-        if disk {
-            text.push_str(&format!("  {}", cell(&pair(g.read_bps, g.write_bps), 13, false)));
-        }
-        if net {
-            text.push_str(&format!("  {}", cell(&pair(g.rx_bps, g.tx_bps), 13, false)));
-        }
-        text.push_str("  ");
         let base = if selected { Style::new().fg(t.sel_fg) } else { Style::new() };
-        let mut spans = vec![sp(cell(g.kind.label(), 9, false), kind_style(t, g.kind)), sp(text, base)];
+        let quiet = if selected { base } else { dim };
+        let host = g.kind == GroupKind::Host;
+        let mut spans = vec![sp(cell(g.kind.label(), 9, false), kind_style(t, g.kind))];
+        // The name, then what runs in it, dim (`build  cargo`).
+        let name = if host { g.name.trim_matches(|ch| ch == '(' || ch == ')').to_string() } else { g.name.clone() };
+        let name = fmt::middle(&name, name_w);
+        let parent = if host || matches!(g.kind, GroupKind::Flatpak | GroupKind::Snap) || g.main == g.name {
+            String::new()
+        } else {
+            g.main.clone()
+        };
+        let room = name_w.saturating_sub(fmt::width(&name) + 2);
+        spans.push(sp(name.clone(), if host { quiet } else { base }));
+        let rest = if parent.is_empty() || room < 3 {
+            " ".repeat(name_w - fmt::width(&name))
+        } else {
+            format!("  {}", fmt::fit(&parent, room))
+        };
+        spans.push(sp(rest, quiet));
+        let num = |text: String, w: usize, zero: bool| {
+            sp(format!(" {}", cell(&text, w, true)), if zero { quiet } else { base })
+        };
+        spans.push(num(g.procs.to_string(), 5, false));
+        let idle = g.cpu < 0.05;
+        spans.push(num(if idle { "·".into() } else { format!("{:.1}", g.cpu) }, 5, idle));
+        spans.push(num(fmt::size(g.rss), 5, false));
+        for (on, v) in [(disk, total(g.read_bps, g.write_bps)), (net, total(g.rx_bps, g.tx_bps))] {
+            if on {
+                let text = fmt::rate_cell(v);
+                let zero = text == "·" || text == "–";
+                spans.push(sp(format!("  {}", cell(&text, 8, true)), if zero { quiet } else { base }));
+            }
+        }
+        spans.push(sp("  ", base));
         spans.extend(isolation(t, g));
         put_row(buf, inner, row, &Line::from(spans));
+    };
+
+    // The groups scroll; the host's row stays under them, below a rule.
+    let host = view.iter().position(|&i| c.groups[i].kind == GroupKind::Host);
+    let others: Vec<usize> = (0..view.len()).filter(|&p| Some(p) != host).collect();
+    let tail = if host.is_some() { 2 } else { 0 };
+    let rows = (inner.height as usize).saturating_sub(1 + tail).max(1);
+    let at = others.iter().position(|&p| p == sel);
+    let scroll = match at {
+        Some(s) if s >= rows => s + 1 - rows,
+        _ => 0,
+    };
+    let mut y = 1u16;
+    for &pos in others.iter().skip(scroll).take(rows) {
+        draw_row(buf, y, pos);
+        y += 1;
     }
-    if view.len() > rows {
-        panel_note(buf, area, t, &format!("{} more · ↑↓", view.len() - rows));
+    if others.len() > rows {
+        panel_note(buf, area, t, &format!("{} more · ↑↓", others.len() - rows));
     }
-    if note_rows > 0 {
-        let mut note = vec![
-            sp("namespaces: ", t.fg(t.dim)),
-            sp("pid net mnt user ipc uts cgroup", t.fg(t.green)),
-            sp(" = isolated · ", t.fg(t.dim)),
-            sp("net shared", t.fg(t.yellow)),
-            sp(" = uses the host network", t.fg(t.dim)),
-        ];
-        if !c.all_read {
-            note.push(sp(" · other users' namespaces need root", t.fg(t.dim)));
-        }
-        put_row(buf, inner, inner.height - 1, &Line::from(note));
+    if let Some(h) = host
+        && y + 1 < inner.height
+    {
+        put_row(buf, inner, y, &Line::from(sp("─".repeat(w), t.fg(t.border))));
+        draw_row(buf, y + 1, h);
     }
 }
 
@@ -246,46 +321,66 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
     let w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     if g.kind != GroupKind::Host {
-        let wrapped = fmt::wrap(&g.cmd, w.saturating_sub(4));
-        for (i, l) in wrapped.iter().take(3).enumerate() {
-            let lead = if i == 0 { "cmd " } else { "    " };
-            lines.push(Line::from(vec![sp(lead, dim), sp(l.clone(), Style::new())]));
-        }
-        lines.push(Line::from(""));
-        let ns = match (g.ns, g.isolated) {
-            (Some(ns), Some(iso)) => {
-                let shown: Vec<String> =
-                    SHOWN_NS.iter().filter(|&&k| iso[k]).map(|&k| format!("{}:[{}]", NS[k], ns[k])).collect();
-                if shown.is_empty() { "the host's namespaces".to_string() } else { shown.join(" ") }
-            }
-            _ => "? another user's: run as root to read them".to_string(),
-        };
-        for (i, l) in fmt::wrap(&ns, w.saturating_sub(5)).into_iter().enumerate() {
-            lines.push(Line::from(vec![sp(if i == 0 { "ns   " } else { "     " }, dim), sp(l, Style::new())]));
+        // One line: the tree below has the processes in full.
+        lines.push(Line::from(vec![
+            sp("cmd  ", dim),
+            sp(fmt::fit(&g.cmd, w.saturating_sub(5)).trim_end().to_string(), Style::new()),
+        ]));
+        let (rel, ids) = ns_lines(g, &app.snap.containers.groups);
+        lines.push(Line::from(vec![
+            sp("ns   ", dim),
+            sp(fmt::fit(&rel, w.saturating_sub(5)).trim_end().to_string(), Style::new()),
+        ]));
+        if !ids.is_empty() {
+            lines.push(Line::from(vec![
+                sp("     ", dim),
+                sp(fmt::fit(&ids, w.saturating_sub(5)).trim_end().to_string(), dim),
+            ]));
         }
         lines.push(Line::from(""));
     }
-    let sw = w.saturating_sub(14).min(30);
+    // As wide as the panel leaves after the label and the values.
+    let sw = w.saturating_sub(5 + 40).clamp(10, 60);
     let tail = |n: usize| g.history.iter().skip(g.history.len().saturating_sub(n));
-    // Scaled to the group's own peak, so a quiet one still shows its shape.
+    // CPU and disk scaled to the group's own peak, so a quiet one still
+    // shows its shape; memory to the machine's, so a flat line looks flat.
     let cpu_max = g.history.iter().map(|h| h.0).fold(5.0f32, f32::max);
-    let mem_max = g.history.iter().map(|h| h.1).max().unwrap_or(1).max(1) as f32;
+    let cpu_peak = g.history.iter().map(|h| h.0).fold(g.cpu, f32::max);
+    let ram = (app.snap.mem.total.max(1)) as f32;
     let io_max = g.history.iter().map(|h| h.2).fold(1.0, f64::max) as f32;
     let io_now = g.read_bps.unwrap_or(0.0) + g.write_bps.unwrap_or(0.0);
+    let io_peak = g.history.iter().map(|h| h.2).fold(io_now, f64::max);
     lines.push(Line::from(vec![
         sp("cpu  ", dim),
         sp(spark(tail(sw).map(|h| h.0 / cpu_max), sw), t.fg(t.green)),
         sp(format!("  {:.0}%", g.cpu), Style::new()),
+        sp(format!(" · peak {cpu_peak:.0}%"), dim),
     ]));
+    // RSS of the group's own processes: a browser's main process outside
+    // its sandbox is not in it, so the main screen's TOP RSS (every
+    // process of that name) can be larger.
     lines.push(Line::from(vec![
-        sp("mem  ", dim),
-        sp(spark(tail(sw).map(|h| h.1 as f32 / mem_max), sw), t.fg(t.magenta)),
+        sp("rss  ", dim),
+        sp(spark(tail(sw).map(|h| h.1 as f32 / ram), sw), t.fg(t.magenta)),
         sp(format!("  {}", fmt::size(g.rss)), Style::new()),
+        sp(format!(" · its {} process{}", g.procs, if g.procs == 1 { "" } else { "es" }), dim),
     ]));
     lines.push(Line::from(vec![
         sp("disk ", dim),
         sp(spark(tail(sw).map(|h| h.2 as f32 / io_max), sw), t.fg(t.blue)),
         sp(format!("  {}", fmt::rate(io_now)), Style::new()),
+        sp(
+            match (g.read_bps, g.write_bps) {
+                (None, None) => String::new(),
+                (r, wr) => format!(
+                    " · peak {} · r {} w {}",
+                    fmt::rate(io_peak),
+                    fmt::bytes(r.unwrap_or(0.0)),
+                    fmt::bytes(wr.unwrap_or(0.0))
+                ),
+            },
+            dim,
+        ),
     ]));
     lines.push(Line::from(net_line(t, g)));
     lines.push(Line::from(""));
@@ -328,6 +423,43 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
     if rows.len() > scroll + room {
         panel_note(buf, area, t, &format!("{} more", rows.len() - scroll - room));
     }
+}
+
+/// The `ns` lines: what the group has of its own, shares with another
+/// group, or takes from the host; then the raw ids, for matching by hand.
+fn ns_lines(g: &Group, all: &[Group]) -> (String, String) {
+    let (Some(ns), Some(iso)) = (g.ns, g.isolated) else {
+        return ("? another user's: run as root to read them".into(), String::new());
+    };
+    let mut own = Vec::new();
+    let mut shared = Vec::new();
+    let mut host = Vec::new();
+    for (k, name) in NS.iter().enumerate() {
+        if !iso[k] {
+            host.push(*name);
+            continue;
+        }
+        let with: Vec<String> = all
+            .iter()
+            .filter(|o| o.kind != GroupKind::Host && o.root != g.root && o.ns.is_some_and(|n| n[k] == ns[k]))
+            .map(|o| format!("{}/{}", o.kind.label(), o.name))
+            .collect();
+        if with.is_empty() {
+            own.push(*name);
+        } else {
+            shared.push(format!("{name} shared with {}", with.join(", ")));
+        }
+    }
+    let mut parts = Vec::new();
+    if !own.is_empty() {
+        parts.push(format!("own {}", own.join(" ")));
+    }
+    parts.extend(shared);
+    if !host.is_empty() {
+        parts.push(format!("the host's {}", host.join(" ")));
+    }
+    let ids: Vec<String> = SHOWN_NS.iter().filter(|&&k| iso[k]).map(|&k| format!("{}:[{}]", NS[k], ns[k])).collect();
+    (parts.join(" · "), ids.join(" "))
 }
 
 /// What the group's network looks like.
@@ -426,6 +558,19 @@ mod tests {
     }
 
     #[test]
+    fn no_isolation_alerts_is_one_line() {
+        use ratatui::crossterm::event::KeyCode;
+
+        use crate::ui::testing::{demo_app, key, screen};
+        let mut app = demo_app();
+        app.on_key(key(KeyCode::Char('C')));
+        app.snap.containers.alerts.clear();
+        let out = screen(&mut app, 160, 44);
+        assert!(out.contains("✓ no isolation alerts · checks: setns/unshare"), "{out}");
+        assert!(!out.contains("Isolation alerts"), "no panel for nothing:\n{out}");
+    }
+
+    #[test]
     fn the_mockup_screen() {
         use ratatui::crossterm::event::KeyCode;
 
@@ -435,20 +580,33 @@ mod tests {
         let out = screen(&mut app, 160, 44);
         for want in [
             "docker 3  bwrap 4 (2 flatpak)  ⚠ 3 isolation alerts",
-            "bwrap    build (cargo)",
-            "pid mnt user ipc · net shared",
-            "⚠ net escaped via setns()",
-            "host     (not sandboxed)                     381",
-            "ns   pid:[4026532811] net:[4026532814] user:[4026532810] mnt:[4026532812]",
+            // The parent dim, without parentheses; the namespace grid.
+            "bwrap    build  cargo",
+            "pid net mnt usr ipc uts  cg",
+            // Spotify: its own pid, mnt, user, ipc; the host's network (yellow).
+            "4   3.2  412M    307 KB    430 KB    ●   ○   ●   ●   ●   ○   ○",
+            "●   ○   ⚠ net escaped via setns()",
+            // The host under a rule, not sorted with the groups.
+            "host     not sandboxed                          381",
+            "ns   own pid net mnt user ipc uts · the host's cgroup",
+            "     pid:[4026532811] net:[4026532814] user:[4026532810] mnt:[4026532812]",
+            "85% · peak 85%",
             "loopback only, as expected (net isolated)",
             "  ├ 12101 rustc --crate-name serde",
             "started with --unshare-net, but pid 12210 called setns() into",
         ] {
             assert!(out.contains(want), "{want} in\n{out}");
         }
+        // No ⚠ ⚠; no legend line (it is in F1); p dims off a Flatpak app.
+        assert!(!out.contains("⚠ ⚠") && !out.contains("namespaces: pid"), "{out}");
+        let buf = crate::ui::testing::buffer(&mut app, 160, 44);
+        let foot = (0..160u16).map(|x| buf[(x, 43)].symbol()).collect::<String>();
+        let px = foot.find(" p flatpak").map(|i| foot[..i].chars().count() as u16 + 1).unwrap();
+        assert_eq!(buf[(px, 43)].fg, app.theme.dim, "{foot}");
+
         // s sorts; f filters the main view to the group.
         app.on_key(key(KeyCode::Char('s')));
-        assert!(screen(&mut app, 160, 44).contains("sort: MEM ▼"));
+        assert!(screen(&mut app, 160, 44).contains("sort: RSS ▼"));
         app.on_key(key(KeyCode::Char('s')));
         app.on_key(key(KeyCode::Char('s')));
         app.on_key(key(KeyCode::Char('s')));

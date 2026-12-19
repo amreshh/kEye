@@ -208,6 +208,10 @@ impl Col {
 const ALL_COLS: [Col; 11] =
     [Col::Pid, Col::User, Col::Cpu, Col::Mem, Col::Rss, Col::Read, Col::Write, Col::Rx, Col::Tx, Col::Gpu, Col::Ctr];
 
+/// How long the GPU column stays after the last process stopped using the
+/// GPU: columns that come and go every second are hard to read.
+pub const GPU_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Dropped first to last when the table is too narrow.
 const DROP_ORDER: [Col; 8] = [Col::Ctr, Col::Gpu, Col::Tx, Col::Rx, Col::Write, Col::Read, Col::Mem, Col::User];
 
@@ -288,7 +292,9 @@ fn procs(buf: &mut Buffer, area: Rect, app: &App) -> usize {
     let mut cols = columns(inner.width as usize, pid_w, |c| match c {
         Col::Read | Col::Write => pr.has_io,
         Col::Rx | Col::Tx => pr.has_net,
-        Col::Gpu => pr.has_gpu,
+        // Only while a process uses it (and a while after), not for every
+        // machine with a GPU.
+        Col::Gpu => pr.has_gpu && app.gpu_seen.is_some_and(|at| at.elapsed() < GPU_HOLD),
         Col::Ctr => has_ctr,
         _ => true,
     });
@@ -341,6 +347,14 @@ fn procs(buf: &mut Buffer, area: Rect, app: &App) -> usize {
         let prefix = app.tree_prefix.get(scroll + r).map(String::as_str).unwrap_or("");
         put_row(buf, inner, row, &proc_line(t, p, &cols, cmd_w, selected, prefix, pr.has_io));
     }
+    // Why the selected process is flagged, on the bottom border.
+    if let Some(p) = app.view.get(sel).map(|&i| &list[i]).filter(|p| p.flagged)
+        && let Some(a) = app.snap.alerts.list.iter().find(|a| a.pid == p.pid && !a.allowlisted)
+    {
+        let text = format!(" ⚠ flagged: {} · rule {} · Enter details ", fmt::sanitize(&a.reason), a.rule);
+        let w = area.width.saturating_sub(4);
+        put(buf, area.x + 2, area.y + area.height - 1, w, &Line::from(sp(fmt::fit(&text, w as usize), t.fg(t.red))));
+    }
     scroll
 }
 
@@ -371,7 +385,7 @@ fn proc_line<'a>(
     for &(c, w) in cols {
         let (text, style) = match c {
             Col::Pid => (p.pid.to_string(), if quiet { dim } else { plain }),
-            Col::User => (p.user.clone(), if quiet { dim } else { plain }),
+            Col::User => (fmt::middle(&p.user, w), if quiet { dim } else { plain }),
             Col::Cpu => {
                 let style = if p.cpu >= 50.0 {
                     pick(t.orange)
@@ -402,8 +416,11 @@ fn proc_line<'a>(
         spans.push(sp(cell(&text, w, right), style));
         spans.push(sp(" ", plain));
     }
+    let me = p.pid == std::process::id();
     let cmd_style = if p.flagged {
         t.fg(t.red)
+    } else if me {
+        dim
     } else if p.cpu >= 50.0 {
         pick(t.bright)
     } else if quiet {
@@ -414,7 +431,8 @@ fn proc_line<'a>(
     if !prefix.is_empty() {
         spans.push(sp(prefix.to_string(), t.fg(t.border)));
     }
-    spans.push(sp(fmt::fit(&p.cmd, cmd_w.saturating_sub(fmt::width(prefix))), cmd_style));
+    let cmd = if me { format!("{} (self)", p.cmd) } else { p.cmd.clone() };
+    spans.push(sp(fmt::fit(&cmd, cmd_w.saturating_sub(fmt::width(prefix))), cmd_style));
     Line::from(spans)
 }
 
@@ -488,9 +506,10 @@ mod tests {
         assert!(!out.contains("BY PROTOCOL") && !out.contains("Short-lived") && !out.contains("Alerts"), "{out}");
         // The marks are explained in the table's title.
         assert!(out.contains("·  = 0") && out.contains("–  = no permission to read"), "{out}");
-        // A CPU is "cpu N", never "thr N" (the title counts "32 thr").
-        assert!(!(0..10).any(|d| out.contains(&format!("thr {d}"))), "{out}");
-        assert!(out.contains("hottest now cpu 5") && out.contains("[kworker/u8:2] 9123 · cpu 5"), "{out}");
+        // A core is "core N", never "cpu N" or "thr N" (the title counts
+        // "32 thr").
+        assert!(!(0..10).any(|d| out.contains(&format!("thr {d}")) || out.contains(&format!("cpu {d}"))), "{out}");
+        assert!(out.contains("[kworker/u8:2] · core 5"), "{out}");
     }
 
     #[test]
@@ -505,7 +524,9 @@ mod tests {
         app.paused = true;
         app.cursor = Some(10);
         let out = text(&frame_sized(&mut app, 200, 55));
-        assert!(out.contains("CPU @-10s") && out.contains("Memory @-10s") && out.contains("-10s · total"), "{out}");
+        assert!(out.contains("CPU @-10s") && out.contains("Memory @-10s"), "{out}");
+        // The core strip is that second; the hot strip names its hottest.
+        assert!(out.contains("▁ ▁  -10s") && out.lines().any(|l| l.contains("│ hot ") && !l.contains("peak")), "{out}");
     }
 
     #[test]
@@ -597,11 +618,26 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_flagged_row_says_why() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut app = demo_app();
+        let out = screen(&mut app, 172, 41);
+        assert!(!out.contains("⚠ flagged:"), "nothing flagged is selected:\n{out}");
+        // The second row is the fake kernel thread.
+        app.on_key(crate::ui::testing::key(KeyCode::Home));
+        app.on_key(crate::ui::testing::key(KeyCode::Down));
+        let out = screen(&mut app, 172, 41);
+        assert!(out.contains("⚠ flagged: fake kernel-thread name, exe in /tmp · rule fake-kthread"), "{out}");
+    }
+
+    #[test]
     fn hot_cpu_is_named_in_the_cpu_panel() {
         let mut app = demo_app();
         app.snap.cpu.hot.push(Some(Hot { cpu: 5, pct: 97.0, pid: Some(6562), comm: "claude".into() }));
         let out = screen(&mut app, 200, 55);
-        assert!(out.contains("hottest now cpu 5  97% · claude (6562)"), "{out}");
+        // The hot strip names the peak's process and its physical core.
+        assert!(out.contains("hot peak 99% · claude · core 5"), "{out}");
+        assert!(!out.contains("cpu 5"), "{out}");
     }
 
     #[test]

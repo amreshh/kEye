@@ -1,20 +1,21 @@
 //! The CPU panel. `c` cycles its views:
 //!
-//! - strip: a bar per logical CPU now, grouped by L3 cache (CCD) or P/E
-//!   cores, then the machine's user, system and iowait over the window,
-//!   with a dash where one CPU ran hot while the rest did not, and who ran
-//!   there;
-//! - spread: the median and p75 across CPUs over the window, and the
-//!   busiest CPU;
-//! - heatmap: each CPU's load over the window, as colour.
+//! - strip: a heat cell per physical core now (the busier of its SMT
+//!   threads), grouped by L3 cache (CCD) or P/E cores; under it, the
+//!   hottest core over the window, a cell a second, and who ran there;
+//!   then the machine's user and system over the window, with iowait as a
+//!   line;
+//! - spread: the same cores and hot strip, then the median and p75 across
+//!   CPUs over the window, and the busiest CPU;
+//! - heatmap: each thread's load over the window, as colour.
 //!
-//! A hot CPU is at least 50% busy and at least twice the machine's total:
-//! one thread at work. `stress -c 32` makes every CPU busy and none hot.
+//! "Core" is a physical core everywhere here: `core 5` is the sixth cell,
+//! not CPU 5, which reads like a percentage.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 use super::widgets::{BLOCKS, PanelKind, Window, border_axis, cursor_stripe, panel, put, put_row, sp, title};
 use crate::app::App;
@@ -28,21 +29,21 @@ use crate::theme::Theme;
 pub const GUTTER: u16 = 4;
 /// The graph's rows, unless the screen is short.
 pub const GRAPH_ROWS: u16 = 7;
-/// The strip's bars: three rows, 24 levels.
-const BAR_ROWS: u16 = 3;
-/// Columns between two groups of bars.
+/// Columns between two groups of cells.
 const GROUP_GAP: u16 = 3;
 
-// ── Strip ───────────────────────────────────────────────────────────────
+// ── Core strip ──────────────────────────────────────────────────────────
 
-/// Where the strip's bars go.
+/// Where the core strip's cells go.
 #[derive(Debug, PartialEq)]
 pub struct Strip {
-    /// Each bar's column and the CPUs it shows (more than one only when
-    /// there are too many CPUs for a bar each).
-    pub bars: Vec<(u16, Vec<usize>)>,
-    /// Each group's first column and label; none with one group.
-    pub groups: Vec<(u16, String)>,
+    /// Each cell's column and the logical CPUs it shows: one physical
+    /// core's threads, or several cores' when there are too many.
+    pub cells: Vec<(u16, Vec<usize>)>,
+    /// Each group's label and its column; none with one group.
+    pub labels: Vec<(u16, String)>,
+    /// Core numbers under the cells: each group's first and last.
+    pub numbers: Vec<(u16, String)>,
     pub width: u16,
 }
 
@@ -55,106 +56,223 @@ fn groups_of(topo: &Topology, n: usize) -> Vec<CpuGroup> {
     }
 }
 
-/// The strip for `n` CPUs in at most `width` columns: a bar per CPU with a
-/// space between, else without, else two (four, …) CPUs to a bar. Groups
-/// are three columns apart and labelled; one group has no label.
+/// The physical cores, each its logical CPUs, in order of their lowest
+/// CPU: as sysfs's thread_siblings_list says, or a core per CPU when it
+/// says nothing usable.
+pub fn physical(topo: &Topology, n: usize) -> Vec<Vec<usize>> {
+    let mut cores: Vec<Vec<usize>> =
+        topo.cores.iter().filter(|v| !v.is_empty() && v.iter().all(|&x| x < n)).cloned().collect();
+    if cores.iter().map(Vec::len).sum::<usize>() != n {
+        return (0..n).map(|i| vec![i]).collect();
+    }
+    for c in &mut cores {
+        c.sort_unstable();
+    }
+    cores.sort_by_key(|c| c[0]);
+    cores
+}
+
+/// The physical core a logical CPU belongs to, as the strip numbers it.
+pub fn core_of(topo: &Topology, n: usize, cpu: usize) -> usize {
+    physical(topo, n).iter().position(|c| c.contains(&cpu)).unwrap_or(cpu)
+}
+
+/// The strip for `n` CPUs in at most `width` columns: a cell per physical
+/// core with a space between, else without, else two (four, …) cores to a
+/// cell. Each group starts with its label; one group has none.
 pub fn strip(topo: &Topology, n: usize, width: u16) -> Strip {
+    let cores = physical(topo, n);
     let groups = groups_of(topo, n);
     let labelled = groups.len() > 1;
+    // Each group's cores, by index.
+    let members: Vec<Vec<usize>> =
+        groups.iter().map(|g| (0..cores.len()).filter(|&i| g.cpus.contains(&cores[i][0])).collect()).collect();
+    let label_w = if labelled { groups.iter().map(|g| fmt::width(&g.label)).max().unwrap_or(0) as u16 + 2 } else { 0 };
     let mut last = None;
     for per in [1usize, 2, 4, 8, 16, 32, 64] {
         for step in [2u16, 1] {
-            let mut bars = Vec::new();
-            let mut labels = Vec::new();
+            let mut out = Strip { cells: Vec::new(), labels: Vec::new(), numbers: Vec::new(), width: 0 };
             let mut x = 0u16;
-            for (gi, g) in groups.iter().enumerate() {
+            for (gi, (g, idx)) in groups.iter().zip(&members).enumerate() {
+                if idx.is_empty() {
+                    continue;
+                }
                 if gi > 0 {
                     x += GROUP_GAP + 1 - step;
                 }
-                let mut cpus = g.cpus.clone();
-                cpus.sort_unstable();
                 if labelled {
-                    labels.push((x, g.label.clone()));
+                    out.labels.push((x, g.label.clone()));
+                    x += label_w;
                 }
-                for chunk in cpus.chunks(per) {
-                    bars.push((x, chunk.to_vec()));
+                let first_x = x;
+                for chunk in idx.chunks(per) {
+                    out.cells.push((x, chunk.iter().flat_map(|&i| cores[i].clone()).collect()));
                     x += step;
                 }
+                let last_x = x - step;
+                out.numbers.push((first_x, idx[0].to_string()));
+                let end = idx[idx.len() - 1].to_string();
+                // The last number ends under the last cell, clear of the first.
+                let ex = (last_x + 1).saturating_sub(fmt::width(&end) as u16);
+                if idx.len() > 1 && ex > first_x + fmt::width(&idx[0].to_string()) as u16 {
+                    out.numbers.push((ex, end));
+                }
             }
-            let w = x.saturating_sub(step - 1);
-            let s = Strip { bars, groups: labels, width: w };
-            if w <= width {
-                return s;
+            out.width = x.saturating_sub(step - 1);
+            if out.width <= width {
+                return out;
             }
-            last = Some(s);
+            last = Some(out);
         }
     }
-    last.unwrap_or(Strip { bars: Vec::new(), groups: Vec::new(), width: 0 })
+    last.unwrap_or(Strip { cells: Vec::new(), labels: Vec::new(), numbers: Vec::new(), width: 0 })
 }
 
-/// Rows the strip takes: the group labels (with more than one group), the
-/// bars and the CPU numbers under them.
-fn strip_rows(s: &Strip) -> u16 {
-    (!s.groups.is_empty()) as u16 + BAR_ROWS + 1
-}
+/// Rows the strip takes: the cells and the numbers under them.
+const STRIP_ROWS: u16 = 2;
 
-/// Draws the strip at the top of `area`, `when` the bars are (`now`,
-/// `-23s`); returns the rows used.
-fn draw_strip(buf: &mut Buffer, area: Rect, t: &Theme, s: &Strip, cores: &[f32], when: &str) -> u16 {
-    let mut y = area.y;
-    if !s.groups.is_empty() {
-        for (i, (x, label)) in s.groups.iter().enumerate() {
-            // The first group's label says when the bars are.
-            let text = if i == 0 { format!("{label} · {when}") } else { label.clone() };
-            let end = s.groups.get(i + 1).map_or(s.width, |g| g.0.saturating_sub(1));
-            let w = end.saturating_sub(*x).max(fmt::width(label) as u16);
-            put(buf, area.x + x, y, w.min(area.width.saturating_sub(*x)), &Line::from(sp(text, t.fg(t.dim))));
-        }
-        y += 1;
+/// Draws the strip at the top of `area` for the CPUs' `cores` loads;
+/// `when` (`-23s`) after it when paused.
+fn draw_strip(buf: &mut Buffer, area: Rect, t: &Theme, s: &Strip, cores: &[f32], when: Option<&str>) {
+    let (y, dim) = (area.y, t.fg(t.dim));
+    for (x, label) in &s.labels {
+        put(buf, area.x + x, y, fmt::width(label) as u16, &Line::from(sp(label.clone(), dim)));
     }
-    for (x, cpus) in &s.bars {
-        let pct = cpus.iter().filter_map(|&c| cores.get(c)).copied().fold(0.0f32, f32::max);
-        let level = ((pct.clamp(0.0, 100.0) / 100.0 * 24.0).round() as usize).min(24);
+    for (x, cpus) in &s.cells {
         let px = area.x + x;
         if px >= area.x + area.width {
             break;
         }
-        if level == 0 {
-            if let Some(c) = buf.cell_mut((px, y + BAR_ROWS - 1)) {
+        let pct = cpus.iter().filter_map(|&c| cores.get(c)).copied().fold(0.0f32, f32::max);
+        let level = ((pct.clamp(0.0, 100.0) / 100.0 * 8.0).ceil() as usize).min(8);
+        if let Some(c) = buf.cell_mut((px, y)) {
+            if pct < 5.0 {
                 c.set_char('▁').set_fg(t.track);
-            }
-            continue;
-        }
-        for k in 0..BAR_ROWS as usize {
-            let fill = level.saturating_sub(8 * k).min(8);
-            if fill == 0 {
-                break;
-            }
-            if let Some(c) = buf.cell_mut((px, y + BAR_ROWS - 1 - k as u16)) {
-                c.set_char(BLOCKS[fill]).set_fg(t.tone(pct));
+            } else {
+                c.set_char(BLOCKS[level.max(1)]).set_fg(t.tone(pct));
             }
         }
     }
-    y += BAR_ROWS;
-    // A CPU number every four bars of each group.
-    let mut free_from = 0u16;
-    let mut group_start = 0usize;
-    for (i, (x, cpus)) in s.bars.iter().enumerate() {
-        if i > 0 && s.bars[i - 1].0 + 2 < *x {
-            group_start = i;
+    for (x, n) in &s.numbers {
+        if x + fmt::width(n) as u16 <= area.width {
+            put(buf, area.x + x, y + 1, fmt::width(n) as u16, &Line::from(sp(n.clone(), dim)));
         }
-        if !(i - group_start).is_multiple_of(4) || *x < free_from {
-            continue;
-        }
-        let text = cpus[0].to_string();
-        let w = fmt::width(&text) as u16;
-        if x + w > area.width {
-            break;
-        }
-        put(buf, area.x + x, y, w, &Line::from(sp(text, t.fg(t.dim))));
-        free_from = x + w + 1;
     }
-    y + 1 - area.y
+    if let Some(when) = when {
+        let text = format!("  {when}");
+        if s.width + fmt::width(&text) as u16 <= area.width {
+            put(buf, area.x + s.width, y, fmt::width(&text) as u16, &Line::from(sp(text, t.fg(t.yellow))));
+        }
+    }
+}
+
+// ── Hot strip ───────────────────────────────────────────────────────────
+
+/// The hottest core's load per column, right-aligned as the graph's.
+fn hot_cols(c: &Cpu, win: &Window, w: usize) -> Vec<Option<f32>> {
+    let len = c.core_history.iter().map(|h| h.len()).max().unwrap_or(0);
+    by_column(win, w, len, |a| c.core_history.iter().filter_map(|h| h.at_age(a)).reduce(f32::max))
+}
+
+/// A hot-strip cell for a load: shade by band, colour by load.
+fn hot_glyph(pct: f32) -> char {
+    match pct {
+        p if p < 25.0 => '░',
+        p if p < 50.0 => '▒',
+        p if p < 75.0 => '▓',
+        _ => '█',
+    }
+}
+
+/// The second the hot strip names: the cursor's when paused, else the
+/// window's peak. Its age, load, logical CPU and the process there when
+/// kEye could tell.
+fn hot_peak<'a>(c: &'a Cpu, win: &Window) -> Option<(usize, f32, usize, Option<&'a Hot>)> {
+    let len = c.core_history.iter().map(|h| h.len()).max().unwrap_or(0);
+    let ages: Vec<usize> = match win.cursor {
+        Some(a) => vec![a],
+        None => (0..win.samples.min(len)).collect(),
+    };
+    let mut best: Option<(usize, f32, usize)> = None;
+    for a in ages {
+        for (cpu, h) in c.core_history.iter().enumerate() {
+            if let Some(v) = h.at_age(a)
+                && best.is_none_or(|b| v > b.1)
+            {
+                best = Some((a, v, cpu));
+            }
+        }
+    }
+    let (age, pct, cpu) = best?;
+    let hot = c.hot.at_age(age).and_then(Option::as_ref).filter(|h| usize::from(h.cpu) == cpu && h.pid.is_some());
+    Some((age, pct, cpu, hot))
+}
+
+/// The hot strip's label, the longest that fits `room`:
+/// `peak 95% · keye (self) · core 5`, then shorter.
+fn hot_label(c: &Cpu, win: &Window, room: usize) -> Option<String> {
+    let (age, pct, cpu, hot) = hot_peak(c, win)?;
+    let n = c.cores.len().max(1);
+    let core = format!("core {}", core_of(&c.topology, n, cpu));
+    let head = match win.cursor {
+        Some(_) => format!("-{} {pct:.0}%", win.age_label(age)),
+        None => format!("peak {pct:.0}%"),
+    };
+    let name = hot.map(|h| fmt::proc_label(&h.comm, h.pid));
+    let mut tries = Vec::new();
+    if let Some(name) = &name {
+        tries.push(format!("{head} · {name} · {core}"));
+        tries.push(format!("{pct:.0}% · {name} · {core}"));
+    }
+    // Who ran there tells more than where: the name, cut if need be,
+    // before the core.
+    if let Some(name) = &name {
+        let pre = format!("{pct:.0}% · ");
+        if room > fmt::width(&pre) + 4 {
+            let w = (room - fmt::width(&pre)).min(fmt::width(name));
+            tries.push(format!("{pre}{}", fmt::fit(name, w).trim_end()));
+        }
+    }
+    tries.push(format!("{head} · {core}"));
+    tries.push(format!("{pct:.0}%"));
+    tries.into_iter().find(|s| fmt::width(s) <= room)
+}
+
+/// The hot strip on `y`: `hot` in the gutter, a cell per column of the
+/// graph `plot` below, then its label. Without room for the label after
+/// the strip, the label comes first and the strip keeps the newest
+/// columns, still over their seconds in the graph.
+fn draw_hot_strip(buf: &mut Buffer, inner: Rect, y: u16, plot: Rect, t: &Theme, c: &Cpu, win: &Window) {
+    let w = plot.width as usize;
+    put(buf, inner.x, y, GUTTER, &Line::from(sp(format!("{:<w$}", "hot", w = GUTTER as usize), t.fg(t.dim))));
+    let after = plot.x + plot.width + 1;
+    let room = (inner.x + inner.width).saturating_sub(after) as usize;
+    // After the strip only when the whole label fits there.
+    let whole = hot_label(c, win, usize::MAX);
+    let (label, label_x, first_col) = match whole {
+        Some(l) if fmt::width(&l) <= room => (Some(l), after, 0),
+        _ => match hot_label(c, win, w / 2) {
+            Some(l) => {
+                let lw = fmt::width(&l);
+                (Some(l), plot.x, (lw + 1).min(w))
+            }
+            None => (None, after, 0),
+        },
+    };
+    for (i, v) in hot_cols(c, win, w).iter().enumerate().skip(first_col) {
+        let Some(v) = v else { continue };
+        if let Some(cell) = buf.cell_mut((plot.x + i as u16, y)) {
+            if *v < 5.0 {
+                cell.set_char('░').set_fg(t.track);
+            } else {
+                cell.set_char(hot_glyph(*v)).set_fg(t.tone(*v));
+            }
+        }
+    }
+    if let Some(label) = label {
+        let lw = fmt::width(&label) as u16;
+        put(buf, label_x, y, lw, &Line::from(sp(label, t.fg(t.bright))));
+    }
 }
 
 // ── Stacked graph ───────────────────────────────────────────────────────
@@ -197,6 +315,30 @@ fn draw_stack(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], colors: [Color; 3
             if let Some(c) = buf.cell_mut((plot.x + x as u16, plot.y + (h - 1 - r) as u16)) {
                 c.set_char(BLOCKS[fill]).set_fg(color);
             }
+        }
+    }
+    busy
+}
+
+/// The total graph: user and system stacked, so the top matches the
+/// header's CPU %; iowait, which Linux counts as idle, as a line at its
+/// own level where the stack leaves room. Returns the cells the stack
+/// filled, as [`draw_stack`] does.
+fn draw_total(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], t: &Theme) -> Vec<Vec<bool>> {
+    let usage: Vec<[f32; 3]> = cols.iter().map(|v| [v[0], v[1], 0.0]).collect();
+    let busy = draw_stack(buf, plot, &usage, [t.green, t.green_dim, t.green_dim]);
+    let (w, h) = (plot.width as usize, plot.height as usize);
+    let cols = &cols[cols.len().saturating_sub(w)..];
+    let x0 = w - cols.len();
+    for (i, v) in cols.iter().enumerate() {
+        if v[2] < 1.0 {
+            continue;
+        }
+        let (row, glyph) = marker(v[2], h);
+        if !busy[row][x0 + i]
+            && let Some(cell) = buf.cell_mut((plot.x + (x0 + i) as u16, plot.y + (h - 1 - row) as u16))
+        {
+            cell.set_char(glyph).set_fg(t.blue);
         }
     }
     busy
@@ -256,174 +398,21 @@ fn spread_cols(c: &Cpu, win: &Window, w: usize) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// Each column's hot sample, the hottest when a column covers several.
-fn hot_cols<'a>(c: &'a Cpu, win: &Window, w: usize) -> Vec<Option<&'a Hot>> {
-    (0..w)
-        .map(|col| {
-            let (lo, hi) = win.ages(col, w);
-            (lo..hi).filter_map(|a| c.hot.at_age(a)?.as_ref()).max_by(|a, b| a.pct.total_cmp(&b.pct))
-        })
-        .collect()
-}
-
-// ── Hot-CPU labels ──────────────────────────────────────────────────────
-
-/// Columns in a row where the same process kept a CPU hot.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Run {
-    pub start: usize,
-    /// The last column, inclusive.
-    pub end: usize,
-    /// The last dash's row, from the bottom.
-    pub row: usize,
-    pub pid: u32,
-    pub comm: String,
-    pub cpu: u16,
-}
-
-/// Runs of at least two columns with the same process, newest first.
-pub fn runs(hots: &[Option<&Hot>], h: usize) -> Vec<Run> {
-    let mut out: Vec<Run> = Vec::new();
-    let mut cur: Option<Run> = None;
-    for (i, hot) in hots.iter().enumerate() {
-        let next = hot.and_then(|x| x.pid.map(|pid| (pid, x)));
-        match (&mut cur, next) {
-            (Some(r), Some((pid, x))) if r.pid == pid && r.end + 1 == i => {
-                r.end = i;
-                r.row = marker(x.pct, h).0;
-                r.cpu = x.cpu;
-            }
-            (_, next) => {
-                if let Some(r) = cur.take().filter(|r| r.end > r.start) {
-                    out.push(r);
-                }
-                cur = next.map(|(pid, x)| Run {
-                    start: i,
-                    end: i,
-                    row: marker(x.pct, h).0,
-                    pid,
-                    comm: x.comm.clone(),
-                    cpu: x.cpu,
-                });
-            }
-        }
-    }
-    if let Some(r) = cur.filter(|r| r.end > r.start) {
-        out.push(r);
-    }
-    out.reverse();
-    out
-}
-
-/// What a cell of the graph holds, for placing labels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Cell {
-    Empty,
-    Area,
-    /// A hot-CPU dash, and whose.
-    Mark(u32),
-    Label,
-}
-
-/// The graph's cells by row from the bottom: the area where `busy`.
-fn cells(busy: &[Vec<bool>]) -> Vec<Vec<Cell>> {
-    busy.iter().map(|r| r.iter().map(|&b| if b { Cell::Area } else { Cell::Empty }).collect()).collect()
-}
-
-/// Where a label goes.
-#[derive(Debug, PartialEq)]
-pub struct Placed {
-    pub x: usize,
-    /// From the bottom.
-    pub row: usize,
-    pub with_pid: bool,
-}
-
-/// Where a run's label goes in a graph `w` columns wide whose cells `grid`
-/// holds (by row from the bottom): on the row below its dashes, from the
-/// first one but never past "now"; else on their row after the last.
-/// It may cover the run's own dashes (a thread that moved between CPUs
-/// leaves some lower), nothing else. Without room the pid goes, then the
-/// label.
-pub fn place(run: &Run, grid: &[Vec<Cell>], w: usize, long: usize, short: usize) -> Option<Placed> {
-    let ok = |c: Cell| c == Cell::Empty || c == Cell::Mark(run.pid);
-    let free = |row: usize, x: usize, len: usize| x + len <= w && (x..x + len).all(|c| ok(grid[row][c]));
-    for (len, with_pid) in [(long, true), (short, false)] {
-        if len > w {
-            continue;
-        }
-        if run.row >= 1 {
-            let x = run.start.min(w - len);
-            if free(run.row - 1, x, len) {
-                return Some(Placed { x, row: run.row - 1, with_pid });
-            }
-        }
-        let x = run.end + 2;
-        if run.row < grid.len() && free(run.row, x, len) {
-            return Some(Placed { x, row: run.row, with_pid });
-        }
-    }
-    None
-}
-
-fn label_spans<'a>(t: &Theme, run: &Run, with_pid: bool) -> Vec<Span<'a>> {
-    let mut v = vec![sp(run.comm.clone(), t.fg(t.bright))];
-    if with_pid {
-        v.push(sp(format!(" {}", run.pid), t.fg(t.dim)));
-    }
-    v.push(sp(" · ", t.fg(t.dim)));
-    v.push(sp(format!("cpu {}", run.cpu), t.fg(t.orange)));
-    v
-}
-
-/// Dashes where a CPU ran hot, in cells the area left empty, and labels
-/// for runs of the same process.
-fn draw_hot(buf: &mut Buffer, plot: Rect, t: &Theme, hots: &[Option<&Hot>], busy: &[Vec<bool>]) {
-    let (w, h) = (plot.width as usize, plot.height as usize);
-    if h == 0 {
-        return;
-    }
-    let mut grid = cells(busy);
-    for (x, hot) in hots.iter().enumerate().take(w) {
-        let Some(hot) = hot else { continue };
-        let (row, glyph) = marker(hot.pct, h);
-        if grid[row][x] != Cell::Empty {
-            continue;
-        }
-        grid[row][x] = Cell::Mark(hot.pid.unwrap_or(0));
-        if let Some(c) = buf.cell_mut((plot.x + x as u16, plot.y + (h - 1 - row) as u16)) {
-            c.set_char(glyph).set_fg(t.yellow);
-        }
-    }
-    for run in runs(hots, h) {
-        let long = fmt::width(&format!("{} {} · cpu {}", run.comm, run.pid, run.cpu));
-        let short = fmt::width(&format!("{} · cpu {}", run.comm, run.cpu));
-        let Some(p) = place(&run, &grid, w, long, short) else { continue };
-        let len = if p.with_pid { long } else { short };
-        grid[p.row][p.x..p.x + len].fill(Cell::Label);
-        let y = plot.y + (h - 1 - p.row) as u16;
-        put(buf, plot.x + p.x as u16, y, len as u16, &Line::from(label_spans(t, &run, p.with_pid)));
-    }
-}
-
 // ── The panel ───────────────────────────────────────────────────────────
 
 /// Inner columns the panel asks for: the graph and its axis, or the
-/// strip with a column between bars if that is wider.
+/// strip with a column between cells if that is wider.
 pub fn content_width(app: &App) -> u16 {
     let c = &app.snap.cpu;
     let s = strip(&c.topology, c.cores.len().max(1), u16::MAX);
     (GUTTER + HISTORY as u16).max(s.width)
 }
 
-/// Inner rows with a `graph`-row graph: the strip (unless `strip` is
-/// false: short screens), the hottest-CPU line, the graph's header and the
-/// graph.
-pub fn content_rows(app: &App, graph: u16, strip: bool) -> u16 {
-    let c = &app.snap.cpu;
-    let labelled = groups_of(&c.topology, c.cores.len().max(1)).len() > 1;
-    let strip = if strip { labelled as u16 + BAR_ROWS + 1 } else { 0 };
-    strip + 1 + 1 + graph
+/// Inner rows with a `graph`-row graph: the core strip (unless `strip` is
+/// false: short screens), the hot strip and the graph.
+pub fn content_rows(_app: &App, graph: u16, strip: bool) -> u16 {
+    let strip = if strip { STRIP_ROWS } else { 0 };
+    strip + 1 + graph
 }
 
 /// The value now, or at the cursor.
@@ -481,79 +470,27 @@ fn strip_and_graph(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu
     let n = c.cores.len().max(1);
     let s = strip(&c.topology, n, inner.width);
     let mut y = 0u16;
-    if inner.height >= strip_rows(&s) + 3 {
-        // Paused, the bars are the cursor's second.
-        let (cores, when) = match win.cursor {
-            Some(a) => {
-                (c.core_history.iter().map(|h| h.at_age(a).unwrap_or(0.0)).collect(), format!("-{}", win.age_label(a)))
-            }
-            None => (c.cores.clone(), "now".to_string()),
+    if inner.height >= STRIP_ROWS + 3 {
+        // Paused, the cells are the cursor's second.
+        let cores: Vec<f32> = match win.cursor {
+            Some(a) => c.core_history.iter().map(|h| h.at_age(a).unwrap_or(0.0)).collect(),
+            None => c.cores.clone(),
         };
-        y = draw_strip(buf, inner, t, &s, &cores, &when);
+        let when = win.cursor.map(|a| format!("-{}", win.age_label(a)));
+        draw_strip(buf, inner, t, &s, &cores, when.as_deref());
+        y = STRIP_ROWS;
     }
-    // The hottest CPU now, or what the cursor's second had.
-    if y < inner.height {
-        put_row(buf, inner, y, &Line::from(hottest(t, c, win)));
-        y += 1;
-    }
-    if y >= inner.height {
-        return;
-    }
-    // The graph's header and legend: the first of these that fits, from
-    // the handoff's words to shorter ones; the hot CPU's mark goes last.
-    let (user, system, iowait, hot) = (('█', t.green), ('█', t.green_dim), ('█', t.blue), ('─', t.yellow));
-    let variants: Vec<Heading> = match view {
-        CpuView::Spread => vec![
-            (format!("SPREAD · across {n} CPUs"), vec![(user, "median"), (system, "p75"), (hot, "busiest CPU")]),
-            (format!("SPREAD · {n} CPUs"), vec![(user, "median"), (system, "p75"), (hot, "busiest")]),
-            (format!("SPREAD · {n} CPUs"), vec![]),
-        ],
-        _ => vec![
-            (
-                format!("TOTAL CPU · % of all {n} threads"),
-                vec![(user, "user"), (system, "system"), (iowait, "iowait"), (hot, "one hot CPU + its process")],
-            ),
-            (
-                format!("TOTAL CPU · % of all {n} threads"),
-                vec![(user, "user"), (system, "system"), (iowait, "iowait"), (hot, "hot CPU")],
-            ),
-            (
-                format!("TOTAL · % of {n} threads"),
-                vec![(user, "user"), (system, "system"), (iowait, "iowait"), (hot, "hot CPU")],
-            ),
-            (format!("TOTAL · % of {n} threads"), vec![(user, "user"), (system, "system"), (iowait, "iowait")]),
-            (format!("TOTAL · % of {n} threads"), vec![]),
-        ],
-    };
-    let width =
-        |(head, legend): &Heading| fmt::width(head) + legend.iter().map(|(_, l)| 2 + 2 + fmt::width(l)).sum::<usize>();
-    let last = variants.len() - 1;
-    let pick = variants.iter().position(|v| width(v) <= inner.width as usize).unwrap_or(last);
-    let (head, legend) = &variants[pick];
-    let mut spans = vec![sp(head.clone(), t.fg(t.dim))];
-    if !legend.is_empty() {
-        // Right-aligned.
-        let gap = (inner.width as usize).saturating_sub(width(&variants[pick])) + 2;
-        spans.push(sp(" ".repeat(gap), Style::new()));
-        for (i, ((glyph, color), label)) in legend.iter().enumerate() {
-            if i > 0 {
-                spans.push(sp("  ", Style::new()));
-            }
-            spans.push(sp(glyph.to_string(), t.fg(*color)));
-            spans.push(sp(format!(" {label}"), t.fg(t.dim)));
-        }
-    }
-    put_row(buf, inner, y, &Line::from(spans));
-    y += 1;
-    let rows = inner.height.saturating_sub(y);
+    let rows = inner.height.saturating_sub(y + 1);
     if rows == 0 || inner.width <= GUTTER + 4 {
         return;
     }
     let gw = (inner.width - GUTTER).min(HISTORY as u16);
-    let plot = Rect { x: inner.x + GUTTER, y: inner.y + y, width: gw, height: rows };
+    let plot = Rect { x: inner.x + GUTTER, y: inner.y + y + 1, width: gw, height: rows };
+    draw_hot_strip(buf, inner, inner.y + y, plot, t, c, win);
     y_axis(buf, inner.x, plot, t);
     let w = gw as usize;
-    match view {
+    let (user, system, iowait, busiest) = (('█', t.green), ('█', t.green_dim), ('─', t.blue), ('─', t.yellow));
+    let legends: Vec<Vec<((char, Color), &str)>> = match view {
         CpuView::Spread => {
             let cols = spread_cols(c, win, w);
             let stack: Vec<[f32; 3]> = cols.iter().map(|v| [v[0], (v[1] - v[0]).max(0.0), 0.0]).collect();
@@ -569,15 +506,70 @@ fn strip_and_graph(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu
                     }
                 }
             }
+            vec![
+                vec![(user, "median CPU"), (system, "p75"), (busiest, "busiest")],
+                vec![(user, "median"), (system, "p75"), (busiest, "max")],
+            ]
         }
         _ => {
-            let cols = total_cols(c, win, w);
-            let busy = draw_stack(buf, plot, &cols, [t.green, t.green_dim, t.blue]);
-            draw_hot(buf, plot, t, &hot_cols(c, win, w), &busy);
+            draw_total(buf, plot, &total_cols(c, win, w), t);
+            vec![
+                vec![(user, "user"), (system, "system"), (iowait, "iowait")],
+                vec![(user, "usr"), (system, "sys"), (iowait, "io")],
+            ]
+        }
+    };
+    // Through the hot strip too: the paused second lines up in both.
+    cursor_stripe(buf, Rect { y: plot.y - 1, height: plot.height + 1, ..plot }, t, win);
+    draw_legend(buf, inner, plot, t, &legends);
+    border_axis(buf, area, plot, t, win, "");
+}
+
+/// A legend for the graph `plot`: the first of `legends` (longest first)
+/// that fits somewhere free, in the graph's top row (right, then left) or
+/// beside it. Failing all, the shortest over the graph's top right: the
+/// colours need their names more than a corner of the graph.
+fn draw_legend(buf: &mut Buffer, inner: Rect, plot: Rect, t: &Theme, legends: &[Vec<((char, Color), &str)>]) {
+    let width = |l: &[((char, Color), &str)]| l.iter().map(|(_, s)| 2 + fmt::width(s) + 2).sum::<usize>() - 2;
+    let free =
+        |buf: &Buffer, x: u16, w: u16| (x..x + w).all(|x| buf.cell((x, plot.y)).is_none_or(|c| c.symbol() == " "));
+    let beside = plot.x + plot.width + 1;
+    let right = inner.x + inner.width;
+    let mut spot = None;
+    'find: for legend in legends {
+        let w = width(legend) as u16;
+        let mut tries = Vec::new();
+        if w <= plot.width {
+            tries.push(plot.x + plot.width - w);
+            tries.push(plot.x);
+        }
+        if beside + w <= right {
+            tries.push(beside);
+        }
+        for x in tries {
+            if free(buf, x, w) {
+                spot = Some((x, legend));
+                break 'find;
+            }
         }
     }
-    cursor_stripe(buf, plot, t, win);
-    border_axis(buf, area, plot, t, win, "");
+    let Some((mut x, legend)) = spot.or_else(|| {
+        let l = legends.last()?;
+        let w = width(l) as u16;
+        (w <= right - plot.x).then(|| ((plot.x + plot.width).max(plot.x + w).min(right) - w, l))
+    }) else {
+        return;
+    };
+    for (i, ((glyph, color), label)) in legend.iter().enumerate() {
+        if i > 0 {
+            put(buf, x, plot.y, 2, &Line::from(sp("  ", Style::new())));
+            x += 2;
+        }
+        let text = format!(" {label}");
+        put(buf, x, plot.y, 1, &Line::from(sp(glyph.to_string(), t.fg(*color))));
+        put(buf, x + 1, plot.y, fmt::width(&text) as u16, &Line::from(sp(text.clone(), t.fg(t.dim))));
+        x += 1 + fmt::width(&text) as u16;
+    }
 }
 
 /// `100`, `50` and `0` left of a percent graph.
@@ -591,42 +583,6 @@ fn y_axis(buf: &mut Buffer, x: u16, plot: Rect, t: &Theme) {
         put(buf, x, plot.y + row, GUTTER, &Line::from(sp(format!("{l:>3} "), t.fg(t.dim))));
     }
 }
-
-/// `hottest now cpu 5  97% · claude (6562)` while a CPU is hot; paused
-/// with the cursor, what that second had: `-23s · total 8% · cpu 5 97% claude`.
-fn hottest<'a>(t: &Theme, c: &'a Cpu, win: &Window) -> Vec<Span<'a>> {
-    let dim = t.fg(t.dim);
-    let hot = c.hot.at_age(win.cursor.unwrap_or(0)).and_then(Option::as_ref);
-    let mut v = Vec::new();
-    match win.cursor {
-        Some(a) => {
-            v.push(sp(format!("-{} · total {:.0}%", win.age_label(a), c.history.at_age(a).unwrap_or(0.0)), dim));
-            if let Some(h) = hot {
-                v.push(sp(" · ", dim));
-                v.push(sp(format!("cpu {}", h.cpu), t.fg(t.orange)));
-                v.push(sp(format!(" {:.0}%", h.pct), t.fg(t.bright)));
-                if h.pid.is_some() {
-                    v.push(sp(format!(" {}", h.comm), t.fg(t.bright)));
-                }
-            }
-        }
-        None => {
-            let Some(h) = hot else { return v };
-            v.push(sp("hottest now ", dim));
-            v.push(sp(format!("cpu {}", h.cpu), t.fg(t.orange)));
-            v.push(sp(format!("  {:.0}%", h.pct), t.fg(t.bright)));
-            if let Some(pid) = h.pid {
-                v.push(sp(" · ", dim));
-                v.push(sp(h.comm.clone(), t.fg(t.bright)));
-                v.push(sp(format!(" ({pid})"), dim));
-            }
-        }
-    }
-    v
-}
-
-/// A graph's header and its legend: each entry's glyph, colour and label.
-type Heading = (String, Vec<((char, Color), &'static str)>);
 
 // ── Heatmap ─────────────────────────────────────────────────────────────
 
@@ -740,58 +696,109 @@ mod tests {
         (0..a.height).map(|y| (0..a.width).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect()
     }
 
-    #[test]
-    fn strip_with_one_group_has_no_labels_or_gaps() {
-        let t = theme();
-        let s = strip(&topo(&[("", 0..8)]), 8, 64);
-        assert_eq!((s.width, s.groups.len()), (15, 0));
-        let mut cores = vec![0.0; 8];
-        (cores[0], cores[3], cores[5]) = (100.0, 50.0, 5.0);
-        let area = Rect::new(0, 0, 16, 4);
-        let mut buf = Buffer::empty(area);
-        assert_eq!(draw_strip(&mut buf, area, &t, &s, &cores, "now"), 4);
-        // 24 levels: 50% is a row and a half, 5% one level.
-        assert_eq!(text(&buf), ["█               ", "█     ▄         ", "█ ▁ ▁ █ ▁ ▁ ▁ ▁ ", "0       4       "]);
-        // Idle CPUs are a track-coloured baseline; load has its tone.
-        assert_eq!(buf[(2, 2)].fg, t.track);
-        assert_eq!((buf[(0, 0)].fg, buf[(6, 1)].fg, buf[(10, 2)].fg), (t.orange, t.yellow, t.green_dim));
-    }
-
-    #[test]
-    fn strip_with_two_l3_groups() {
-        let t = theme();
-        // A CCD of cpus 0–3 and 8–11, the other 4–7 and 12–15: interleaved,
-        // as Linux numbers SMT siblings.
+    /// 16 threads in two CCDs, SMT siblings eight apart as Linux numbers
+    /// them: CCD0 has cpus 0–3 and 8–11, CCD1 4–7 and 12–15.
+    fn two_ccds() -> Topology {
         let mut tp = topo(&[("CCD0", 0..0), ("CCD1", 0..0)]);
         tp.groups[0].cpus = vec![0, 1, 2, 3, 8, 9, 10, 11];
         tp.groups[1].cpus = vec![4, 5, 6, 7, 12, 13, 14, 15];
-        let s = strip(&tp, 16, 40);
-        // 8 bars a group with spaces, three columns between groups.
-        assert_eq!(s.width, 15 + 3 + 15);
-        assert_eq!(s.groups, [(0, "CCD0".to_string()), (18, "CCD1".to_string())]);
-        assert_eq!(s.bars[4], (8, vec![8]));
-        assert_eq!(s.bars[8], (18, vec![4]));
-        let mut cores = vec![0.0; 16];
-        cores[12] = 100.0;
-        let area = Rect::new(0, 0, 34, 5);
-        let mut buf = Buffer::empty(area);
-        assert_eq!(draw_strip(&mut buf, area, &t, &s, &cores, "now"), 5);
-        let rows = text(&buf);
-        assert_eq!(rows[0], "CCD0 · now        CCD1            ");
-        // cpu 12 is the fifth bar of CCD1.
-        assert_eq!(&rows[1][..], "                          █       ");
-        assert_eq!(rows[4], "0       8         4       12      ");
-        // Too narrow for spaces: bars touch, groups keep their gap.
-        let dense = strip(&tp, 16, 20);
-        assert_eq!(dense.width, 8 + 3 + 8);
-        assert_eq!(dense.bars[8].0, 11);
+        tp.cores = (0..8).map(|i| vec![i, i + 8]).collect();
+        tp
     }
 
     #[test]
-    fn many_cpus_share_bars() {
+    fn the_strip_is_a_cell_per_physical_core() {
+        let t = theme();
+        let tp = two_ccds();
+        let s = strip(&tp, 16, 40);
+        assert_eq!(s.labels, [(0, "CCD0".to_string()), (16, "CCD1".to_string())]);
+        assert_eq!(s.cells.len(), 8);
+        // A core's cell shows both its threads.
+        assert_eq!(s.cells[4], (22, vec![4, 12]));
+        assert_eq!(s.width, 29);
+        let mut cores = vec![0.0; 16];
+        cores[12] = 100.0;
+        let area = Rect::new(0, 0, 30, 2);
+        let mut buf = Buffer::empty(area);
+        draw_strip(&mut buf, area, &t, &s, &cores, None);
+        let rows = text(&buf);
+        // cpu 12 is core 4's second thread: the first cell of CCD1. Numbers
+        // are cores, each group's first and last, not threads.
+        assert_eq!(rows[0], "CCD0  ▁ ▁ ▁ ▁   CCD1  █ ▁ ▁ ▁ ");
+        assert_eq!(rows[1], "      0     3         4     7 ");
+        assert_eq!((buf[(22, 0)].fg, buf[(6, 0)].fg), (t.tone(100.0), t.track));
+        assert_eq!(core_of(&tp, 16, 12), 4);
+        // Narrow: cells touch, groups keep their gap.
+        let dense = strip(&tp, 16, 24);
+        assert_eq!(dense.width, 6 + 4 + 3 + 6 + 4);
+        // Paused: when, after the strip.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 2));
+        draw_strip(&mut buf, Rect::new(0, 0, 40, 2), &t, &s, &cores, Some("-23s"));
+        assert!(text(&buf)[0].ends_with("▁ ▁ ▁  -23s     "), "{:?}", text(&buf)[0]);
+    }
+
+    #[test]
+    fn without_smt_facts_a_cpu_is_a_core_and_many_share_cells() {
+        assert_eq!(physical(&topo(&[("", 0..4)]), 4), [vec![0], vec![1], vec![2], vec![3]]);
         let s = strip(&topo(&[("", 0..256)]), 256, 64);
-        assert!(s.width <= 64, "{}", s.width);
-        assert_eq!(s.bars[0].1, [0, 1, 2, 3]);
+        assert!(s.width <= 64 && s.labels.is_empty(), "{}", s.width);
+        assert_eq!(s.cells[0].1, [0, 1, 2, 3]);
+    }
+
+    /// Four CPUs, quiet but for cpu 2 at 100% ten seconds ago, run by a
+    /// cargo test binary.
+    fn one_hot_second() -> Cpu {
+        let mut c = Cpu { cores: vec![1.0; 4], core_history: vec![History::default(); 4], ..Default::default() };
+        for age in (0..60).rev() {
+            for (cpu, h) in c.core_history.iter_mut().enumerate() {
+                h.push(if cpu == 2 && age == 10 { 100.0 } else { 1.0 });
+            }
+            let hot = Hot { cpu: 2, pct: 100.0, pid: Some(4242), comm: "keye-76d74108a6".into() };
+            c.hot.push((age == 10).then_some(hot));
+        }
+        c
+    }
+
+    #[test]
+    fn the_hot_label_names_the_peak_then_gets_shorter() {
+        let c = one_hot_second();
+        let win = Window { samples: 60, secs: 60, cursor: None };
+        assert_eq!(hot_label(&c, &win, 80).as_deref(), Some("peak 100% · keye · core 2"));
+        assert_eq!(hot_label(&c, &win, 20).as_deref(), Some("100% · keye · core 2"));
+        // The process before the core; then only the load.
+        assert_eq!(hot_label(&c, &win, 12).as_deref(), Some("100% · keye"));
+        assert_eq!(hot_label(&c, &win, 6).as_deref(), Some("100%"));
+        // Paused on a quiet second: that second, not the window's peak.
+        let paused = Window { cursor: Some(30), ..win };
+        assert_eq!(hot_label(&c, &paused, 80).as_deref(), Some(&*format!("-{} 1% · core 0", paused.age_label(30))));
+    }
+
+    #[test]
+    fn the_hot_strip_lines_up_with_the_graph() {
+        let t = theme();
+        let c = one_hot_second();
+        let win = Window { samples: 60, secs: 60, cursor: None };
+        // Room after the strip: the label goes there.
+        let inner = Rect::new(0, 0, 100, 2);
+        let plot = Rect { x: 4, y: 1, width: 60, height: 1 };
+        let mut buf = Buffer::empty(inner);
+        draw_hot_strip(&mut buf, inner, 0, plot, &t, &c, &win);
+        let row = &text(&buf)[0];
+        assert!(row.starts_with("hot ░"), "{row}");
+        // Ten seconds ago is ten columns left of "now", over the graph's.
+        assert_eq!(buf[(4 + 59 - 10, 0)].symbol(), "█");
+        assert_eq!(buf[(4 + 59 - 10, 0)].fg, t.tone(100.0));
+        assert!(row[row.char_indices().nth(65).unwrap().0..].starts_with("peak 100% · keye · core 2"), "{row}");
+        // No room after it: the label first, the strip keeps the newest
+        // columns where they were.
+        let win = Window { samples: 36, secs: 36, cursor: None };
+        let inner = Rect::new(0, 0, 40, 2);
+        let plot = Rect { x: 4, y: 1, width: 36, height: 1 };
+        let mut buf = Buffer::empty(inner);
+        draw_hot_strip(&mut buf, inner, 0, plot, &t, &c, &win);
+        let row = &text(&buf)[0];
+        assert!(row.starts_with("hot 100% · keye ░"), "{row}");
+        assert_eq!(buf[(4 + 35 - 10, 0)].symbol(), "█");
     }
 
     #[test]
@@ -811,6 +818,24 @@ mod tests {
     }
 
     #[test]
+    fn iowait_is_a_line_not_part_of_the_usage() {
+        let t = theme();
+        let area = Rect::new(0, 0, 1, 4);
+        let mut buf = Buffer::empty(area);
+        // An idle machine waiting on a disk: 0% busy, 50% iowait.
+        let busy = draw_total(&mut buf, area, &[[0.0, 0.0, 50.0]], &t);
+        assert!(busy.iter().all(|row| !row[0]), "nothing is busy");
+        assert_eq!(text(&buf), [" ", "▁", " ", " "]);
+        assert_eq!(buf[(0, 1)].fg, t.blue);
+        // Busy 50% too: the stack stops at the header's 50%, iowait is no
+        // longer added on top of it.
+        let mut buf = Buffer::empty(area);
+        draw_total(&mut buf, area, &[[40.0, 10.0, 50.0]], &t);
+        assert_eq!(text(&buf), [" ", "▁", "█", "█"]);
+        assert_eq!((buf[(0, 1)].fg, buf[(0, 2)].fg), (t.blue, t.green_dim));
+    }
+
+    #[test]
     fn markers_sit_where_the_value_is() {
         assert_eq!(marker(100.0, 7), (6, '▔'));
         assert_eq!(marker(50.0, 7), (3, '─'));
@@ -818,77 +843,21 @@ mod tests {
         assert_eq!(marker(0.0, 7), (0, '▁'));
     }
 
-    fn hot(pid: u32, cpu: u16, pct: f32) -> Hot {
-        Hot { cpu, pct, pid: Some(pid), comm: "yes".into() }
-    }
-
     #[test]
-    fn runs_of_the_same_process() {
-        let (a, b, c) = (hot(10, 5, 97.0), hot(10, 6, 99.0), hot(20, 1, 60.0));
-        let cols = [None, Some(&a), Some(&b), None, Some(&c), Some(&a)];
-        // pid 10 for two columns (its CPU moved: the last one counts); the
-        // single columns get no label.
-        assert_eq!(runs(&cols, 7), [Run { start: 1, end: 2, row: 6, pid: 10, comm: "yes".into(), cpu: 6 }]);
-    }
+    fn the_legend_sits_in_the_graph_and_hot_marks_are_gone() {
+        use ratatui::crossterm::event::KeyCode;
 
-    #[test]
-    fn hot_labels_go_below_then_beside_then_shorter() {
-        let run = Run { start: 50, end: 57, row: 6, pid: 4242, comm: "yes".into(), cpu: 5 };
-        let empty = vec![vec![Cell::Empty; 60]; 7];
-        // Below the dashes, moved left so it ends at "now".
-        let long = "yes 4242 · cpu 5".len() - 1;
-        assert_eq!(place(&run, &empty, 60, long, 11), Some(Placed { x: 60 - long, row: 5, with_pid: true }));
-        // Below is taken: beside the last dash, if it fits before "now".
-        let mut busy = empty.clone();
-        busy[5].iter_mut().for_each(|c| *c = Cell::Area);
-        let early = Run { start: 10, end: 20, ..run.clone() };
-        assert_eq!(place(&early, &busy, 60, long, 11), Some(Placed { x: 22, row: 6, with_pid: true }));
-        // Neither fits whole: without the pid, else nothing.
-        let tight = Run { start: 30, end: 42, ..run.clone() };
-        assert_eq!(place(&tight, &busy, 60, 16, 12), Some(Placed { x: 44, row: 6, with_pid: true }));
-        let tighter = Run { start: 30, end: 46, ..run.clone() };
-        assert_eq!(place(&tighter, &busy, 60, 16, 12), Some(Placed { x: 48, row: 6, with_pid: false }));
-        let no_room = Run { start: 30, end: 50, ..run.clone() };
-        assert_eq!(place(&no_room, &busy, 60, 16, 12), None);
-        // The run's own lower dashes may be covered; another process's not.
-        let mut marks = empty.clone();
-        marks[5][55] = Cell::Mark(4242);
-        assert_eq!(place(&run, &marks, 60, long, 11), Some(Placed { x: 60 - long, row: 5, with_pid: true }));
-        marks[5][56] = Cell::Mark(7);
-        assert_eq!(place(&run, &marks, 60, long, 11), None);
-    }
-
-    #[test]
-    fn a_hot_cpu_gets_dashes_and_a_label() {
-        let t = theme();
-        let mut c = Cpu::default();
-        for age in (0..60).rev() {
-            let busy = (10..=30).contains(&age);
-            c.user_hist.push(3.0);
-            c.sys_hist.push(0.0);
-            c.iowait_hist.push(0.0);
-            c.history.push(3.0);
-            c.hot.push(busy.then(|| hot(4242, 5, 100.0)));
-        }
-        let win = Window { samples: 60, secs: 60, cursor: None };
-        let plot = Rect::new(0, 0, 60, 7);
-        let mut buf = Buffer::empty(plot);
-        let busy = draw_stack(&mut buf, plot, &total_cols(&c, &win, 60), [Color::Green; 3]);
-        draw_hot(&mut buf, plot, &t, &hot_cols(&c, &win, 60), &busy);
-        let rows = text(&buf);
-        // Dashes along the top from 30 s ago to 10 s ago, the label below
-        // from where they start.
-        assert_eq!(
-            (buf[(28, 0)].symbol(), buf[(29, 0)].symbol(), buf[(49, 0)].symbol(), buf[(50, 0)].symbol()),
-            (" ", "▔", "▔", " ")
-        );
-        assert!(rows[0].chars().filter(|&ch| ch == '▔').count() == 21, "{}", rows[0]);
-        assert!(rows[1].starts_with(&format!("{}yes 4242 · cpu 5", " ".repeat(29))), "{}", rows[1]);
-        assert_eq!(buf[(29, 0)].fg, t.yellow);
-        // `yes 4242 · ` then the CPU in orange.
-        assert_eq!(buf[(29 + 11, 1)].fg, t.orange);
-        // The total stays low: one CPU of many.
-        assert_eq!(rows[6].chars().filter(|&ch| ch != ' ').count(), 60);
-        let _ = History::default();
+        use crate::ui::testing::{demo_app, key, screen};
+        let mut app = demo_app();
+        let out = screen(&mut app, 172, 41);
+        // No header row: the legend is on the graph's top row, at 100.
+        assert!(out.lines().any(|l| l.contains("│ 100 ") && l.contains("█ user  █ system  ─ iowait")), "{out}");
+        assert!(!out.contains("TOTAL CPU") && !out.contains("hottest now") && !out.contains("cpu 5"), "{out}");
+        assert!(out.contains("CCD0  ▁") && out.contains("core 5"), "{out}");
+        // The spread view says what its bands are, in the same place.
+        app.on_key(key(KeyCode::Char('c')));
+        let out = screen(&mut app, 172, 41);
+        // Its busiest line runs along the top: the legend takes a gap.
+        assert!(out.contains("█ median CPU  █ p75  ─ busiest") || out.contains("█ median  █ p75  ─ max"), "{out}");
     }
 }

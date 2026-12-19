@@ -32,6 +32,8 @@ pub enum Screen {
     Agents,
     /// Every alert, newest first (!).
     Alerts,
+    /// Every Falco rule read, and why any is skipped (D, then f).
+    FalcoRules,
 }
 
 /// How the containers screen sorts its groups (s); the host stays last.
@@ -241,6 +243,11 @@ pub struct App {
     /// The CPU panel's view (c).
     pub cpu_view: crate::config::CpuView,
     pub alert_sel: usize,
+    /// The Falco rule list's first row; the screen clamps it.
+    pub falco_scroll: usize,
+    /// When a listed process last used the GPU: the GPU column stays for
+    /// [`crate::ui::main_screen::GPU_HOLD`] after, so it doesn't flicker.
+    pub gpu_seen: Option<Instant>,
     /// The selected connection in the focused network panel.
     pub conn_sel: usize,
     /// The selected row of the disk panel's process list.
@@ -317,6 +324,8 @@ impl App {
             hide_idle: false,
             cpu_view: crate::config::CpuView::default(),
             alert_sel: 0,
+            falco_scroll: 0,
+            gpu_seen: None,
             conn_sel: 0,
             disk_sel: 0,
             lists_shown: true,
@@ -429,6 +438,9 @@ impl App {
                 c.sample(&mut self.snap);
                 self.snap.clock = clock;
             }
+        }
+        if self.snap.procs.list.iter().any(|p| p.gpu.is_some_and(|g| g >= 0.5)) {
+            self.gpu_seen = Some(Instant::now());
         }
         self.rebuild_view();
     }
@@ -610,11 +622,15 @@ impl App {
         }
         match self.screen() {
             Screen::Main => self.main_key(key),
-            Screen::Doctor => {
-                if key.code == KeyCode::Esc {
-                    self.back();
+            Screen::Doctor => match key.code {
+                KeyCode::Esc => self.back(),
+                KeyCode::Char('f') => {
+                    self.falco_scroll = 0;
+                    self.push(Screen::FalcoRules);
                 }
-            }
+                _ => {}
+            },
+            Screen::FalcoRules => self.falco_key(key),
             Screen::ProcessDetail(_) => self.detail_key(key),
             Screen::Flagged(_) => self.flagged_key(key),
             Screen::Security => self.security_key(key),
@@ -622,6 +638,24 @@ impl App {
             Screen::Flatpak => self.flatpak_key(key),
             Screen::Agents => self.agents_key(key),
             Screen::Alerts => self.alerts_key(key),
+        }
+    }
+
+    fn falco_key(&mut self, key: KeyEvent) {
+        let scroll = |app: &mut App, delta: isize| {
+            // Drawing clamps the bottom; the list is never longer than this.
+            let max = app.snap.alerts.sources.falco_rules.len() + 2;
+            app.falco_scroll = (app.falco_scroll as isize + delta).clamp(0, max as isize) as usize;
+        };
+        match key.code {
+            KeyCode::Esc => self.back(),
+            KeyCode::Up => scroll(self, -1),
+            KeyCode::Down => scroll(self, 1),
+            KeyCode::PageUp => scroll(self, -10),
+            KeyCode::PageDown => scroll(self, 10),
+            KeyCode::Home => scroll(self, -1_000_000),
+            KeyCode::End => scroll(self, 1_000_000),
+            _ => {}
         }
     }
 
@@ -1596,6 +1630,23 @@ mod tests {
         assert_eq!(app.screens, [Screen::Main, Screen::Alerts]);
         app.on_key(key(KeyCode::Esc));
         assert_eq!(app.screen(), Screen::Main);
+    }
+
+    #[test]
+    fn doctor_f_lists_falco_rules() {
+        let mut app = demo_app();
+        app.on_key(key(KeyCode::Char('D')));
+        app.on_key(key(KeyCode::Char('f')));
+        assert_eq!(app.screens, [Screen::Main, Screen::Doctor, Screen::FalcoRules]);
+        let out = crate::ui::testing::screen(&mut app, 140, 30);
+        assert!(out.contains("4 running · 3 skipped"), "{out}");
+        assert!(out.contains("Write below etc") && out.contains("disabled in keye.toml"), "{out}");
+        // Scrolling past the end stays put; Esc goes back to the doctor.
+        app.on_key(key(KeyCode::End));
+        let _ = crate::ui::testing::screen(&mut app, 140, 30);
+        assert_eq!(app.falco_scroll, 0, "everything fits, so nothing to scroll");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.screen(), Screen::Doctor);
     }
 
     #[test]

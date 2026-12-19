@@ -862,9 +862,22 @@ fn alerts() -> Alerts {
                 ),
             ],
             hint: None,
+            falco_rules: std::sync::Arc::new(vec![
+                falco_rule("Run shell untrusted", High, "start", None),
+                falco_rule("Netcat Remote Code Execution in Container", Med, "start", None),
+                falco_rule("Write below etc", High, "file", None),
+                falco_rule("Outbound Connection to C2 Servers", Med, "net", None),
+                falco_rule("Read sensitive file untrusted", Med, "", Some("only for system calls kEye does not watch")),
+                falco_rule("Create Symlink Over Sensitive Files", Low, "", Some("disabled in keye.toml")),
+                falco_rule("K8s Serviceaccount Created", Low, "", Some("source k8s_audit: needs a Falco plugin")),
+            ]),
         },
         rules: 90,
     }
+}
+
+fn falco_rule(name: &str, severity: Severity, on: &str, skipped: Option<&str>) -> FalcoRule {
+    FalcoRule { name: name.into(), severity, on: on.into(), skipped: skipped.map(Into::into) }
 }
 
 /// The flagged detail for the mockup's fake kernel thread (9123) and its

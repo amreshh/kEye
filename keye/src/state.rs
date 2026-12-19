@@ -1000,6 +1000,21 @@ pub struct Sources {
     pub rows: Vec<SourceRow>,
     /// A last line such as "add paths in ~/.config/keye/keye.toml, then R".
     pub hint: Option<String>,
+    /// Every Falco rule read, running ones first: the doctor screen's
+    /// rule list (D, then f). Shared: built once per load, not per tick.
+    pub falco_rules: std::sync::Arc<Vec<FalcoRule>>,
+}
+
+/// A Falco rule as the rule list shows it.
+#[derive(Clone, Debug)]
+pub struct FalcoRule {
+    pub name: String,
+    pub severity: Severity,
+    /// What it runs on: `start`, `file`, `net`, joined by `,`. Empty when
+    /// skipped.
+    pub on: String,
+    /// Why kEye skips it; `None` when it runs.
+    pub skipped: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
