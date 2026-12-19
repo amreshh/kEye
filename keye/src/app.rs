@@ -245,6 +245,9 @@ pub struct App {
     pub alert_sel: usize,
     /// The Falco rule list's first row; the screen clamps it.
     pub falco_scroll: usize,
+    /// When a listed process last used the GPU: the GPU column stays for
+    /// [`crate::ui::main_screen::GPU_HOLD`] after, so it doesn't flicker.
+    pub gpu_seen: Option<Instant>,
     /// The selected connection in the focused network panel.
     pub conn_sel: usize,
     /// The selected row of the disk panel's process list.
@@ -322,6 +325,7 @@ impl App {
             cpu_view: crate::config::CpuView::default(),
             alert_sel: 0,
             falco_scroll: 0,
+            gpu_seen: None,
             conn_sel: 0,
             disk_sel: 0,
             lists_shown: true,
@@ -434,6 +438,9 @@ impl App {
                 c.sample(&mut self.snap);
                 self.snap.clock = clock;
             }
+        }
+        if self.snap.procs.list.iter().any(|p| p.gpu.is_some_and(|g| g >= 0.5)) {
+            self.gpu_seen = Some(Instant::now());
         }
         self.rebuild_view();
     }

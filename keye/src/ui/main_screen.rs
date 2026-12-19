@@ -208,6 +208,10 @@ impl Col {
 const ALL_COLS: [Col; 11] =
     [Col::Pid, Col::User, Col::Cpu, Col::Mem, Col::Rss, Col::Read, Col::Write, Col::Rx, Col::Tx, Col::Gpu, Col::Ctr];
 
+/// How long the GPU column stays after the last process stopped using the
+/// GPU: columns that come and go every second are hard to read.
+pub const GPU_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Dropped first to last when the table is too narrow.
 const DROP_ORDER: [Col; 8] = [Col::Ctr, Col::Gpu, Col::Tx, Col::Rx, Col::Write, Col::Read, Col::Mem, Col::User];
 
@@ -288,7 +292,9 @@ fn procs(buf: &mut Buffer, area: Rect, app: &App) -> usize {
     let mut cols = columns(inner.width as usize, pid_w, |c| match c {
         Col::Read | Col::Write => pr.has_io,
         Col::Rx | Col::Tx => pr.has_net,
-        Col::Gpu => pr.has_gpu,
+        // Only while a process uses it (and a while after), not for every
+        // machine with a GPU.
+        Col::Gpu => pr.has_gpu && app.gpu_seen.is_some_and(|at| at.elapsed() < GPU_HOLD),
         Col::Ctr => has_ctr,
         _ => true,
     });
@@ -340,6 +346,14 @@ fn procs(buf: &mut Buffer, area: Rect, app: &App) -> usize {
         }
         let prefix = app.tree_prefix.get(scroll + r).map(String::as_str).unwrap_or("");
         put_row(buf, inner, row, &proc_line(t, p, &cols, cmd_w, selected, prefix, pr.has_io));
+    }
+    // Why the selected process is flagged, on the bottom border.
+    if let Some(p) = app.view.get(sel).map(|&i| &list[i]).filter(|p| p.flagged)
+        && let Some(a) = app.snap.alerts.list.iter().find(|a| a.pid == p.pid && !a.allowlisted)
+    {
+        let text = format!(" ⚠ flagged: {} · rule {} · Enter details ", fmt::sanitize(&a.reason), a.rule);
+        let w = area.width.saturating_sub(4);
+        put(buf, area.x + 2, area.y + area.height - 1, w, &Line::from(sp(fmt::fit(&text, w as usize), t.fg(t.red))));
     }
     scroll
 }
@@ -598,6 +612,19 @@ mod tests {
         assert!(!out.contains("Disk I/O") && !app.lists_shown, "{out}");
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Procs);
+    }
+
+    #[test]
+    fn a_selected_flagged_row_says_why() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut app = demo_app();
+        let out = screen(&mut app, 172, 41);
+        assert!(!out.contains("⚠ flagged:"), "nothing flagged is selected:\n{out}");
+        // The second row is the fake kernel thread.
+        app.on_key(crate::ui::testing::key(KeyCode::Home));
+        app.on_key(crate::ui::testing::key(KeyCode::Down));
+        let out = screen(&mut app, 172, 41);
+        assert!(out.contains("⚠ flagged: fake kernel-thread name, exe in /tmp · rule fake-kthread"), "{out}");
     }
 
     #[test]

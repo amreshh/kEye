@@ -13,7 +13,7 @@ use crate::app::{App, Focus};
 use crate::features;
 use crate::fmt;
 use crate::history::{HISTORY, History};
-use crate::state::{DiskDev, ExitStatus, Gpu};
+use crate::state::{DiskDev, ExitStatus, Gpu, ShortEvent};
 use crate::theme::Theme;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -924,7 +924,7 @@ pub fn short_lived(buf: &mut Buffer, area: Rect, app: &App) {
     let head = format!("{:<8} {:>7} {:>5} {:>4} COMMAND", "TIME", "PID", "LIFE", "EXIT");
     put_row(buf, inner, 1, &line(vec![sp(head, dim)]));
     let cw = (inner.width as usize).saturating_sub(29);
-    for (i, e) in s.events.iter().take(inner.height.saturating_sub(2) as usize).enumerate() {
+    for (i, (e, n)) in collapse(&s.events).into_iter().take(inner.height.saturating_sub(2) as usize).enumerate() {
         let (exit, style) = match e.exit {
             ExitStatus::Code(0) => ("0".to_string(), dim),
             ExitStatus::Code(c) => (c.to_string(), t.fg(t.red)),
@@ -936,15 +936,48 @@ pub fn short_lived(buf: &mut Buffer, area: Rect, app: &App) {
             sp(format!(" {:>7} ", e.pid), Style::new()),
             sp(format!("{:>5}", fmt::lifetime_ms(e.life_ms)), t.fg(t.accent)),
             sp(format!(" {exit:>4}"), style),
-            sp(format!(" {}", fmt::fit(&e.cmd, cw)), Style::new()),
+            sp(
+                format!(" {}", fmt::fit(&e.cmd, cw.saturating_sub(if n > 1 { 4 } else { 0 }))).trim_end().to_string(),
+                Style::new(),
+            ),
+            sp(if n > 1 { format!(" ×{n}") } else { String::new() }, t.fg(t.yellow)),
         ]);
         put_row(buf, inner, 2 + i as u16, &l);
     }
 }
 
+/// Runs of the same command with the same exit, newest first: the newest
+/// of each and how many there were (`git status ×6`). A different exit
+/// gets its own row, so a failure is never folded into successes.
+fn collapse(events: &[ShortEvent]) -> Vec<(&ShortEvent, usize)> {
+    let mut out: Vec<(&ShortEvent, usize)> = Vec::new();
+    for e in events {
+        match out.iter_mut().find(|(f, _)| f.cmd == e.cmd && f.exit == e.exit) {
+            Some((_, n)) => *n += 1,
+            None => out.push((e, 1)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_lived_repeats_collapse() {
+        let ev = |pid, cmd: &str, exit| ShortEvent {
+            time: "14:32:06".into(),
+            pid,
+            life_ms: 2,
+            exit: ExitStatus::Code(exit),
+            cmd: cmd.into(),
+        };
+        let events = [ev(9, "git status", 0), ev(8, "pasta", 0), ev(7, "git status", 0), ev(6, "git status", 128)];
+        let rows: Vec<(u32, usize)> = collapse(&events).iter().map(|(e, n)| (e.pid, *n)).collect();
+        // The newest git status stands for two; its failure keeps a row.
+        assert_eq!(rows, [(9, 2), (8, 1), (6, 1)]);
+    }
 
     #[test]
     fn memory_amounts_add_up() {
