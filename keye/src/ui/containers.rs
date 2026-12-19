@@ -97,7 +97,7 @@ fn isolation<'a>(t: &Theme, g: &Group) -> Vec<Span<'a>> {
 fn sort_label(s: GroupSort) -> &'static str {
     match s {
         GroupSort::Cpu => "CPU%",
-        GroupSort::Mem => "MEM",
+        GroupSort::Mem => "RSS",
         GroupSort::Procs => "PROCS",
         GroupSort::Disk => "DISK",
         GroupSort::Net => "NET",
@@ -172,7 +172,7 @@ fn groups(buf: &mut Buffer, area: Rect, app: &App, view: &[usize], sel: usize) {
     let disk = w >= 88;
     let name_w = 23 + w.saturating_sub(120).min(10);
     let mut head =
-        format!("{}{} {} {} {}", cell("KIND", 9, false), cell("NAME", name_w, false), "PROCS", " CPU%", "  MEM");
+        format!("{}{} {} {} {}", cell("KIND", 9, false), cell("NAME", name_w, false), "PROCS", " CPU%", "  RSS");
     if disk {
         head.push_str(&format!("  {}", cell("DISK R/W /s", 13, false)));
     }
@@ -277,10 +277,14 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
         sp(spark(tail(sw).map(|h| h.0 / cpu_max), sw), t.fg(t.green)),
         sp(format!("  {:.0}%", g.cpu), Style::new()),
     ]));
+    // RSS of the group's own processes: a browser's main process outside
+    // its sandbox is not in it, so the main screen's TOP RSS (every
+    // process of that name) can be larger.
     lines.push(Line::from(vec![
-        sp("mem  ", dim),
+        sp("rss  ", dim),
         sp(spark(tail(sw).map(|h| h.1 as f32 / mem_max), sw), t.fg(t.magenta)),
         sp(format!("  {}", fmt::size(g.rss)), Style::new()),
+        sp(format!(" · its {} process{}", g.procs, if g.procs == 1 { "" } else { "es" }), dim),
     ]));
     lines.push(Line::from(vec![
         sp("disk ", dim),
@@ -448,7 +452,7 @@ mod tests {
         }
         // s sorts; f filters the main view to the group.
         app.on_key(key(KeyCode::Char('s')));
-        assert!(screen(&mut app, 160, 44).contains("sort: MEM ▼"));
+        assert!(screen(&mut app, 160, 44).contains("sort: RSS ▼"));
         app.on_key(key(KeyCode::Char('s')));
         app.on_key(key(KeyCode::Char('s')));
         app.on_key(key(KeyCode::Char('s')));

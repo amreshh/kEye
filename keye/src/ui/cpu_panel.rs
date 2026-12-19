@@ -202,6 +202,30 @@ fn draw_stack(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], colors: [Color; 3
     busy
 }
 
+/// The total graph: user and system stacked, so the top matches the
+/// header's CPU %; iowait, which Linux counts as idle, as a line at its
+/// own level where the stack leaves room. Returns the cells the stack
+/// filled, as [`draw_stack`] does.
+fn draw_total(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], t: &Theme) -> Vec<Vec<bool>> {
+    let usage: Vec<[f32; 3]> = cols.iter().map(|v| [v[0], v[1], 0.0]).collect();
+    let busy = draw_stack(buf, plot, &usage, [t.green, t.green_dim, t.green_dim]);
+    let (w, h) = (plot.width as usize, plot.height as usize);
+    let cols = &cols[cols.len().saturating_sub(w)..];
+    let x0 = w - cols.len();
+    for (i, v) in cols.iter().enumerate() {
+        if v[2] < 1.0 {
+            continue;
+        }
+        let (row, glyph) = marker(v[2], h);
+        if !busy[row][x0 + i]
+            && let Some(cell) = buf.cell_mut((plot.x + (x0 + i) as u16, plot.y + (h - 1 - row) as u16))
+        {
+            cell.set_char(glyph).set_fg(t.blue);
+        }
+    }
+    busy
+}
+
 /// Where a value's marker goes in a graph `h` rows high: its row from the
 /// bottom, and the glyph for where in that row it falls.
 fn marker(pct: f32, h: usize) -> (usize, char) {
@@ -501,7 +525,8 @@ fn strip_and_graph(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu
     }
     // The graph's header and legend: the first of these that fits, from
     // the handoff's words to shorter ones; the hot CPU's mark goes last.
-    let (user, system, iowait, hot) = (('█', t.green), ('█', t.green_dim), ('█', t.blue), ('─', t.yellow));
+    // iowait is idle time, so it is a line of its own, not part of the stack.
+    let (user, system, iowait, hot) = (('█', t.green), ('█', t.green_dim), ('─', t.blue), ('─', t.yellow));
     let variants: Vec<Heading> = match view {
         CpuView::Spread => vec![
             (format!("SPREAD · across {n} CPUs"), vec![(user, "median"), (system, "p75"), (hot, "busiest CPU")]),
@@ -572,7 +597,7 @@ fn strip_and_graph(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu
         }
         _ => {
             let cols = total_cols(c, win, w);
-            let busy = draw_stack(buf, plot, &cols, [t.green, t.green_dim, t.blue]);
+            let busy = draw_total(buf, plot, &cols, t);
             draw_hot(buf, plot, t, &hot_cols(c, win, w), &busy);
         }
     }
@@ -808,6 +833,24 @@ mod tests {
         assert_eq!(text(&buf), ["▄ ", "█▂"]);
         assert_eq!((buf[(0, 1)].fg, buf[(0, 0)].fg), (Color::Red, Color::Blue));
         assert_eq!(busy, [vec![true, true], vec![true, false]]);
+    }
+
+    #[test]
+    fn iowait_is_a_line_not_part_of_the_usage() {
+        let t = theme();
+        let area = Rect::new(0, 0, 1, 4);
+        let mut buf = Buffer::empty(area);
+        // An idle machine waiting on a disk: 0% busy, 50% iowait.
+        let busy = draw_total(&mut buf, area, &[[0.0, 0.0, 50.0]], &t);
+        assert!(busy.iter().all(|row| !row[0]), "nothing is busy");
+        assert_eq!(text(&buf), [" ", "▁", " ", " "]);
+        assert_eq!(buf[(0, 1)].fg, t.blue);
+        // Busy 50% too: the stack stops at the header's 50%, iowait is no
+        // longer added on top of it.
+        let mut buf = Buffer::empty(area);
+        draw_total(&mut buf, area, &[[40.0, 10.0, 50.0]], &t);
+        assert_eq!(text(&buf), [" ", "▁", "█", "█"]);
+        assert_eq!((buf[(0, 1)].fg, buf[(0, 2)].fg), (t.blue, t.green_dim));
     }
 
     #[test]

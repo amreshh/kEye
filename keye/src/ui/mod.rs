@@ -196,6 +196,15 @@ pub fn screen_areas(area: Rect) -> [Rect; 3] {
 }
 
 /// Places `right` at the right edge of `area` and `left` in what remains.
+/// A header row less a column at each end: some terminals cut the last
+/// column, or draw a glyph wider than it measures, and the clock is there.
+fn padded(area: Rect) -> Rect {
+    if area.width < 20 {
+        return area;
+    }
+    Rect { x: area.x + 1, width: area.width - 2, ..area }
+}
+
 fn split_line(buf: &mut Buffer, area: Rect, left: Line, right: Line) {
     let rw = right.width() as u16;
     if rw < area.width {
@@ -209,6 +218,7 @@ fn split_line(buf: &mut Buffer, area: Rect, left: Line, right: Line) {
 /// every 1s  16:15:09` on the right. Narrow, whole items go: the version,
 /// uptime, load and tasks on the left, then "every" and "self".
 pub fn header_main(buf: &mut Buffer, area: Rect, app: &App) {
+    let area = padded(area);
     let t = &app.theme;
     let s = &app.snap;
     let h = &s.host;
@@ -333,6 +343,7 @@ pub fn banner(buf: &mut Buffer, area: Rect, app: &App) {
 
 /// Sub-screen header: `◀ Esc  kEye › <crumbs>` with the clock on the right.
 pub fn header_sub(buf: &mut Buffer, area: Rect, app: &App, crumbs: Vec<Span<'_>>, right: Vec<Span<'_>>) {
+    let area = padded(area);
     let t = &app.theme;
     let mut left = vec![sp("◀ Esc", t.fg(t.dim)), sp("  ", Style::new()), sp("kEye", t.bold(t.accent))];
     left.extend(crumbs);
@@ -553,7 +564,9 @@ mod tests {
         for w in [70u16, 80, 100, 130, 170] {
             let text = screen(&mut app, w, 30);
             let top = text.lines().next().unwrap();
-            assert!(top.starts_with("kEye"), "{w}: {top}");
+            // A column free at each end (A4): the clock is never in the last one.
+            assert!(top.starts_with(" kEye"), "{w}: {top}");
+            assert!(top.ends_with(' ') && top.trim_end().ends_with(|c: char| c.is_ascii_digit()), "{w}: {top}");
             assert!(top.contains("devbox") && top.contains("probes"), "{w}: {top}");
             if top.contains("load") {
                 assert!(top.contains("load 2.41 1.98 1.75"), "{w}: {top}");
