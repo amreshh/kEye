@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::widgets::{PanelKind, cell, grid, panel, panel_note, put_row, sp, title};
+use super::widgets::{PanelKind, cell, fill_row, grid, panel, panel_note, put_row, sp, title};
 use crate::app::App;
 use crate::fmt;
 use crate::state::{Mark, Probes, Snapshot};
@@ -64,13 +64,11 @@ pub fn row_count(app: &App, panel: usize) -> usize {
 /// and privileges; DNS and the kernel. Below 120 columns, one column: the
 /// focused panel gets the room and the others a few rows each, so Tab
 /// moves it.
-fn layout(body: Rect, focus: usize) -> [Rect; 6] {
+fn layout(body: Rect, focus: usize, needs: [u16; 6]) -> [Rect; 6] {
     const SMALL: u16 = 5;
     let h = body.height;
     if body.width >= 120 || h < SMALL * 5 + 8 {
-        let h1 = (h * 38 / 100).max(5).min(h);
-        let h2 = (h * 26 / 100).max(4).min(h - h1);
-        let h3 = h - h1 - h2;
+        let [h1, h2, h3] = row_heights(h, [needs[0].max(needs[1]), needs[2].max(needs[3]), needs[4].max(needs[5])]);
         let row = |y: u16, height: u16| Rect { y, height, ..body };
         let (r1, r2, r3) = (row(body.y, h1), row(body.y + h1, h2), row(body.y + h1 + h2, h3));
         let top = grid(r1, &[6, 6], 1);
@@ -85,6 +83,30 @@ fn layout(body: Rect, focus: usize) -> [Rect; 6] {
         *r = Rect { y, height, ..body };
         y += height;
     }
+    out
+}
+
+/// The three rows' heights in `h`: each its panels' `needs` (rows, head,
+/// notes and frame) as far as they fit, at least 8 (a little less when
+/// `h` is short), the room left to the ports and DNS rows, which grow.
+/// Fixed shares (38%, 26%, 36%) left the empty panels as tall as the
+/// full ones.
+fn row_heights(h: u16, needs: [u16; 3]) -> [u16; 3] {
+    let floor = (h / 3).min(8);
+    let mut out = [floor; 3];
+    let mut left = h - floor * 3;
+    // The smallest needs first, so a short panel never takes the room a
+    // long one needs.
+    let mut order = [0, 1, 2];
+    order.sort_by_key(|&i| needs[i]);
+    for (k, &i) in order.iter().enumerate() {
+        let share = left / (3 - k as u16);
+        let give = needs[i].saturating_sub(out[i]).min(share);
+        out[i] += give;
+        left -= give;
+    }
+    out[0] += left / 2;
+    out[2] += left - left / 2;
     out
 }
 
@@ -131,7 +153,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     super::header_sub(buf, header, app, crumbs, right);
     let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
 
-    let areas = layout(body, app.sec_focus);
+    // What each panel would show at about half the width.
+    let needs: [u16; 6] = std::array::from_fn(|i| {
+        let tab = build(app, i, (body.width as usize / 2).saturating_sub(4));
+        let gap = usize::from(!tab.notes.is_empty());
+        (tab.rows.len().max(1) + usize::from(!tab.head.is_empty()) + tab.notes.len() + gap + 2) as u16
+    });
+    let areas = layout(body, app.sec_focus, needs);
     for (i, a) in areas.into_iter().enumerate() {
         let (name, detail) = match i {
             LISTENING => {
@@ -159,19 +187,25 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         let kind = if app.sec_focus == i { PanelKind::Focused } else { PanelKind::Normal };
         let inner = panel(buf, a, t, title(t, name, detail), kind);
         let table = build(app, i, inner.width as usize);
-        let hidden = draw_table(buf, inner, t, &table, app.sec_scroll[i]);
+        let focused = app.sec_focus == i;
+        let hidden = draw_table(buf, inner, t, &table, app.sec_scroll[i], focused);
         if hidden > 0 {
-            let more =
-                if app.sec_focus == i { format!("{hidden} more · ↑↓") } else { format!("{hidden} more · Tab") };
+            let n = table.rows.len();
+            let more = if focused {
+                format!("{} of {n} · ↑↓ PgUp PgDn", app.sec_scroll[i].min(n.saturating_sub(1)) + 1)
+            } else {
+                format!("{hidden} more · Tab")
+            };
             panel_note(buf, a, t, &more);
         }
     }
     super::footer(buf, footer, app, super::SECURITY_KEYS);
 }
 
-/// Draws the head, the rows that fit from `scroll`, and the notes at the
-/// bottom. Returns how many rows are out of view.
-fn draw_table(buf: &mut Buffer, inner: Rect, t: &Theme, tab: &Table, scroll: usize) -> usize {
+/// Draws the head, the rows that fit with row `sel` in view, and the
+/// notes at the bottom; in the focused panel, `sel` is the highlighted
+/// row ↑↓ move. Returns how many rows are out of view.
+fn draw_table(buf: &mut Buffer, inner: Rect, t: &Theme, tab: &Table, sel: usize, focused: bool) -> usize {
     if inner.height == 0 {
         return 0;
     }
@@ -186,8 +220,12 @@ fn draw_table(buf: &mut Buffer, inner: Rect, t: &Theme, tab: &Table, scroll: usi
     if tab.rows.is_empty() {
         put_row(buf, inner, y, &Line::from(sp(tab.empty.clone(), t.fg(t.dim))));
     }
-    let first = scroll.min(tab.rows.len().saturating_sub(space));
+    let sel = sel.min(tab.rows.len().saturating_sub(1));
+    let first = sel.saturating_sub(space.saturating_sub(1));
     for (i, l) in tab.rows.iter().skip(first).take(space).enumerate() {
+        if focused && first + i == sel {
+            fill_row(buf, inner, y + i as u16, t.sel_bg);
+        }
         put_row(buf, inner, y + i as u16, l);
     }
     for (i, n) in tab.notes.iter().take(notes).enumerate() {
@@ -402,8 +440,10 @@ fn listening(app: &App, width: usize) -> Table<'static> {
     let list = &app.snap.security.listening;
     let aw = list.iter().map(|l| l.addr.len()).max().unwrap_or(9).clamp(9, 24);
     let pid_w = list.iter().filter_map(|l| l.pid).map(|p| p.to_string().len()).max().unwrap_or(5).max(5);
+    // The container labels whole, up to 14.
+    let cw = list.iter().filter_map(|l| l.ctr.as_deref()).map(fmt::width).max().unwrap_or(3).clamp(3, 14);
     // PROTO ADDR PORT PID  PROCESS CTR SINCE TAG
-    let fixed = 5 + 1 + aw + 1 + 5 + 1 + pid_w + 2 + 1 + 6 + 1 + 5 + 6;
+    let fixed = 5 + 1 + aw + 1 + 5 + 1 + pid_w + 2 + 1 + cw + 1 + 5 + 6;
     let pw = width.saturating_sub(fixed).clamp(8, 40);
     let head = format!(
         "{} {} {} {}  {} {} {}",
@@ -412,12 +452,39 @@ fn listening(app: &App, width: usize) -> Table<'static> {
         cell("PORT", 5, true),
         cell("PID", pid_w, true),
         cell("PROCESS", pw, false),
-        cell("CTR", 6, false),
+        cell("CTR", cw, false),
         "SINCE"
     );
+    // One row for a process's three or more ports on the same protocol and
+    // address, in the order they come: a proxy on 15 ports is one row.
+    let mut groups: Vec<Vec<&crate::state::Listener>> = Vec::new();
+    for l in list {
+        let same = |g: &crate::state::Listener| {
+            g.tcp == l.tcp
+                && g.addr == l.addr
+                && g.pid == l.pid
+                && l.pid.is_some()
+                && g.process == l.process
+                && g.ctr == l.ctr
+                && g.new == l.new
+                && g.flagged == l.flagged
+        };
+        match groups.iter_mut().find(|g| same(g[0])) {
+            Some(g) => g.push(l),
+            None => groups.push(vec![l]),
+        }
+    }
+    // Two ports (80 and 443) read fine as two rows.
+    let groups: Vec<(&crate::state::Listener, Vec<u16>)> = groups
+        .into_iter()
+        .flat_map(|g| match g.len() {
+            3.. => vec![(g[0], g.iter().map(|l| l.port).collect())],
+            _ => g.into_iter().map(|l| (l, vec![l.port])).collect(),
+        })
+        .collect();
     let mut rows = Vec::new();
     let mut unknown = 0;
-    for l in list {
+    for (l, ports) in groups {
         unknown += usize::from(l.pid.is_none());
         // Whose it is, when not which process.
         let process = match &l.process {
@@ -431,9 +498,11 @@ fn listening(app: &App, width: usize) -> Table<'static> {
             cell(&l.port.to_string(), 5, true),
             cell(&l.pid.map_or("-".into(), |p| p.to_string()), pid_w, true),
             cell(&process, pw, false),
-            cell(l.ctr.as_deref().unwrap_or("-"), 6, false),
+            cell(l.ctr.as_deref().unwrap_or("-"), cw, false),
             cell(&l.age_secs.map_or("-".into(), fmt::age), 5, false),
         );
+        let more: Vec<String> = ports[1..].iter().map(u16::to_string).collect();
+        let text = if more.is_empty() { text } else { format!("{text} +{} {}", more.len(), more.join(" ")) };
         if !keep(app, &text, l.ctr.as_deref()) {
             continue;
         }
@@ -482,13 +551,16 @@ fn dns(app: &App, width: usize) -> Table<'static> {
     let pid_w = log.entries.iter().filter_map(|e| e.pid).map(|p| p.to_string().len()).max().unwrap_or(5).max(5);
     let aw = 15;
     // TIME PID PROCESS QUERY TYPE ANSWER CC TAG
-    let fixed = 8 + 2 + pid_w + 2 + 9 + 1 + 1 + 4 + 1 + aw + 1 + 3 + 12;
-    let qw = width.saturating_sub(fixed).clamp(12, 60);
+    let fixed = |pw: usize| 8 + 2 + pid_w + 2 + pw + 1 + 1 + 4 + 1 + aw + 1 + 3 + 12;
+    // The process's whole name (systemd-resolve) while the query keeps 24.
+    let longest = log.entries.iter().map(|e| fmt::width(&e.process)).max().unwrap_or(9).clamp(9, 16);
+    let pw = if width >= fixed(longest) + 24 { longest } else { 9 };
+    let qw = width.saturating_sub(fixed(pw)).clamp(12, 60);
     let head = format!(
         "{}  {}  {} {} {} {} {}",
         cell("TIME", 8, false),
         cell("PID", pid_w, true),
-        cell("PROCESS", 9, false),
+        cell("PROCESS", pw, false),
         cell("QUERY", qw, false),
         cell("TYPE", 4, false),
         cell("ANSWER", aw, false),
@@ -502,7 +574,7 @@ fn dns(app: &App, width: usize) -> Table<'static> {
             "{}  {}  {} {} {} {} {}",
             cell(&e.time, 8, false),
             cell(&e.pid.map_or("-".into(), |p| p.to_string()), pid_w, true),
-            cell(&e.process, 9, false),
+            cell(&e.process, pw, false),
             cell(&e.query, qw, false),
             cell(&e.qtype, 4, false),
             cell(&e.answer, aw, false),
@@ -695,6 +767,71 @@ mod tests {
     use super::*;
     use crate::ui::testing::{demo_app, key, screen};
     use ratatui::crossterm::event::KeyCode;
+
+    #[test]
+    fn a_process_listening_on_many_ports_is_one_row() {
+        let mut app = demo_app();
+        let l = |port, pid: Option<u32>, process: &str| crate::state::Listener {
+            tcp: true,
+            addr: "0.0.0.0".into(),
+            port,
+            pid,
+            process: Some(process.into()),
+            user: "dev".into(),
+            ctr: Some("sb:systemd".into()),
+            ..Default::default()
+        };
+        app.snap.security.listening = vec![
+            l(5671, Some(1931), "pasta"),
+            l(6789, Some(1931), "pasta"),
+            l(8080, Some(1931), "pasta"),
+            l(8000, Some(9177), "python3"),
+            // Unknown owners are never folded together.
+            l(9000, None, "?"),
+            l(9001, None, "?"),
+        ];
+        let tab = listening(&app, 160);
+        let text: Vec<String> = tab.rows.iter().map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!(text.len(), 4, "{text:#?}");
+        assert!(text[0].contains(" 5671 ") && text[0].contains("+2 6789 8080"), "{text:#?}");
+        // The container label is whole.
+        assert!(text[0].contains("sb:systemd"), "{text:#?}");
+    }
+
+    #[test]
+    fn the_cursor_moves_and_the_view_follows() {
+        let mut app = demo_app();
+        app.on_key(key(KeyCode::Char('X')));
+        app.snap.security.listening = (1..=60)
+            .map(|p| crate::state::Listener {
+                tcp: true,
+                addr: "0.0.0.0".into(),
+                port: p,
+                pid: Some(u32::from(p)),
+                process: Some(format!("srv{p}")),
+                ..Default::default()
+            })
+            .collect();
+        let out = screen(&mut app, 160, 50);
+        assert!(out.contains(" srv1 ") && !out.contains(" srv60 "), "{out}");
+        for _ in 0..59 {
+            app.on_key(key(KeyCode::Down));
+        }
+        assert_eq!(app.sec_scroll[LISTENING], 59);
+        let out = screen(&mut app, 160, 50);
+        assert!(out.contains(" srv60 ") && out.contains("60 of 60"), "{out}");
+    }
+
+    #[test]
+    fn rows_take_the_height_their_panels_need() {
+        // Tall: the empty files row keeps its floor, the others their
+        // needs, and the rest goes to the ports and DNS rows.
+        assert_eq!(row_heights(78, [31, 8, 20]), [40, 8, 30]);
+        // Short: all need more than there is, so even shares.
+        assert_eq!(row_heights(30, [40, 40, 40]), [10, 10, 10]);
+        // Tiny: never more than the height.
+        assert_eq!(row_heights(10, [20, 2, 20]).iter().sum::<u16>(), 10);
+    }
 
     fn text_of(l: &Line) -> String {
         l.spans.iter().map(|s| s.content.as_ref()).collect()

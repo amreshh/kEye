@@ -43,6 +43,9 @@ pub struct Collector {
     uptime: Option<ProcFile>,
     swap_prev: Option<(u64, Instant)>,
     primed: bool,
+    /// Samples with rates so far: kEye's own start-up (loading the eBPF
+    /// programs and the lists) is not news in the hot strip.
+    rate_samples: u32,
     bpf: Bpf,
     env: Env,
     listen: listen::ListenTracker,
@@ -92,6 +95,7 @@ impl Collector {
             uptime: ProcFile::try_open("/proc/uptime"),
             swap_prev: None,
             primed: false,
+            rate_samples: 0,
             bpf: Bpf::start(no_ebpf),
             env: environment(),
             listen: listen::ListenTracker::new(),
@@ -269,13 +273,19 @@ impl Collector {
         }
 
         if rates {
-            // The busiest CPU, when it stands out, and who kept it busy.
-            let hot = crate::state::Hot::of(&snap.cpu.cores, snap.cpu.total).map(|(cpu, pct)| {
-                let list = &snap.procs.list;
-                let pid = self.hot.find(cpu, list.iter().map(|p| (p.pid, p.cpu)));
-                let comm = pid.and_then(|pid| list.iter().find(|p| p.pid == pid)).map(|p| p.comm.clone());
-                crate::state::Hot { cpu: cpu as u16, pct, pid, comm: comm.unwrap_or_default() }
-            });
+            // The busiest CPU, when it stands out, and who kept it busy;
+            // not kEye itself in its first seconds.
+            self.rate_samples = self.rate_samples.saturating_add(1);
+            let starting = self.rate_samples <= 3;
+            let me = std::process::id();
+            let hot = crate::state::Hot::of(&snap.cpu.cores, snap.cpu.total)
+                .map(|(cpu, pct)| {
+                    let list = &snap.procs.list;
+                    let pid = self.hot.find(cpu, list.iter().map(|p| (p.pid, p.cpu)));
+                    let comm = pid.and_then(|pid| list.iter().find(|p| p.pid == pid)).map(|p| p.comm.clone());
+                    crate::state::Hot { cpu: cpu as u16, pct, pid, comm: comm.unwrap_or_default() }
+                })
+                .filter(|h| !(starting && h.pid == Some(me)));
             snap.cpu.hot.push(hot);
             snap.cpu.history.push(snap.cpu.total);
             snap.cpu.user_hist.push(snap.cpu.user);

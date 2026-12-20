@@ -4,14 +4,14 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use super::widgets::{PanelKind, cell, fill_row, grid, panel, panel_note, put_row, sp, spark, title};
+use super::widgets::{PanelKind, area_chart, cell, fill_row, grid, panel, panel_note, put_row, sp, spark, title};
 use crate::app::{App, GroupSort};
 use crate::fmt;
 use crate::state::{Group, GroupKind, Severity};
-use crate::sys::sandbox::{NET, NS};
+use crate::sys::sandbox::{GROUP_HISTORY, NET, NS};
 use crate::theme::Theme;
 
 /// The namespaces the selected group's `ns` line shows, in the mockup's
@@ -24,6 +24,9 @@ pub struct TreeRow {
     pub prefix: String,
     pub cmd: String,
     pub cpu: f32,
+    /// Siblings folded into this row: the same command line and no
+    /// children (`nginx: worker process ×32`); 1 for one process.
+    pub count: usize,
 }
 
 /// The selected group's processes as a tree; the host's busiest as a list.
@@ -33,7 +36,7 @@ pub fn tree(g: &Group) -> Vec<TreeRow> {
         let mut list: Vec<_> = g.members.iter().collect();
         list.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
         for m in list {
-            out.push(TreeRow { pid: m.pid, prefix: String::new(), cmd: m.cmd.clone(), cpu: m.cpu });
+            out.push(TreeRow { pid: m.pid, prefix: String::new(), cmd: m.cmd.clone(), cpu: m.cpu, count: 1 });
         }
         return out;
     }
@@ -41,18 +44,34 @@ pub fn tree(g: &Group) -> Vec<TreeRow> {
     let mut roots: Vec<_> = g.members.iter().filter(|m| !pids.contains(&m.ppid) || m.ppid == m.pid).collect();
     roots.sort_by_key(|m| m.pid);
     fn walk(g: &Group, m: &crate::state::Member, prefix: String, cont: String, out: &mut Vec<TreeRow>, depth: usize) {
-        out.push(TreeRow { pid: m.pid, prefix, cmd: m.cmd.clone(), cpu: m.cpu });
+        out.push(TreeRow { pid: m.pid, prefix, cmd: m.cmd.clone(), cpu: m.cpu, count: 1 });
         if depth > 32 {
             return;
         }
-        let mut kids: Vec<_> = g.members.iter().filter(|c| c.ppid == m.pid && c.pid != m.pid).collect();
+        let children = |p: u32| g.members.iter().filter(move |c| c.ppid == p && c.pid != p);
+        let mut kids: Vec<_> = children(m.pid).collect();
         kids.sort_by_key(|c| c.pid);
-        let n = kids.len();
-        for (i, k) in kids.into_iter().enumerate() {
+        // Childless siblings with the same command line, one row each
+        // run: the first's pid, their CPU together.
+        let mut runs: Vec<Vec<&crate::state::Member>> = Vec::new();
+        for k in kids {
+            let leaf = children(k.pid).next().is_none();
+            match runs.last_mut() {
+                Some(run) if leaf && run[0].cmd == k.cmd && children(run[0].pid).next().is_none() => run.push(k),
+                _ => runs.push(vec![k]),
+            }
+        }
+        let n = runs.len();
+        for (i, run) in runs.into_iter().enumerate() {
             let last = i + 1 == n;
             let p = format!("{cont}{}", if last { "└ " } else { "├ " });
             let c = format!("{cont}{}", if last { "  " } else { "│ " });
-            walk(g, k, p, c, out, depth + 1);
+            if run.len() == 1 {
+                walk(g, run[0], p, c, out, depth + 1);
+            } else {
+                let cpu = run.iter().map(|k| k.cpu).sum();
+                out.push(TreeRow { pid: run[0].pid, prefix: p, cmd: run[0].cmd.clone(), cpu, count: run.len() });
+            }
         }
     }
     for r in roots {
@@ -320,70 +339,95 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
     let inner = panel(buf, area, t, title(t, &name, detail), kind);
     let w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
+    // The graphs first, across the panel: a line of values over each,
+    // and up to three rows a graph when the panel is tall. A short one
+    // keeps a line a graph, the values beside it.
+    let gh: u16 = match inner.height {
+        44.. => 3,
+        32.. => 2,
+        _ => 1,
+    };
+    let sw = if gh > 1 { w.saturating_sub(5) } else { w.saturating_sub(5 + 2 + 40).max(10) }.min(GROUP_HISTORY);
+    let tail = |n: usize| g.history.iter().skip(g.history.len().saturating_sub(n));
+    // CPU and disk scaled to the group's own peak, so a quiet one still
+    // shows its shape; memory to the machine's, so a flat line looks flat.
+    let cpu_max = tail(sw).map(|h| h.0).fold(5.0f32, f32::max);
+    let cpu_peak = tail(sw).map(|h| h.0).fold(g.cpu, f32::max);
+    let ram = (app.snap.mem.total.max(1)) as f32;
+    let io_max = tail(sw).map(|h| h.2).fold(1.0, f64::max) as f32;
+    let io_now = g.read_bps.unwrap_or(0.0) + g.write_bps.unwrap_or(0.0);
+    let io_peak = tail(sw).map(|h| h.2).fold(io_now, f64::max);
+    let shown = tail(sw).count();
+    let span = if shown > 0 {
+        format!(" · last {}", fmt::age((shown as f64 * app.interval.as_secs_f64()).round() as u64))
+    } else {
+        String::new()
+    };
+    let disk_detail = match (g.read_bps, g.write_bps) {
+        (None, None) => String::new(),
+        (r, wr) => format!(
+            " · peak {} · r {} w {}",
+            fmt::rate(io_peak),
+            fmt::bytes(r.unwrap_or(0.0)),
+            fmt::bytes(wr.unwrap_or(0.0))
+        ),
+    };
+    // RSS of the group's own processes: a browser's main process outside
+    // its sandbox is not in it, so the main screen's TOP RSS (every
+    // process of that name) can be larger.
+    let graphs: [(&str, Vec<f32>, Color, String, String); 3] = [
+        (
+            "cpu  ",
+            tail(sw).map(|h| h.0 / cpu_max).collect(),
+            t.green,
+            format!("{:.0}%", g.cpu),
+            format!(" · peak {cpu_peak:.0}%{span}"),
+        ),
+        (
+            "rss  ",
+            tail(sw).map(|h| h.1 as f32 / ram).collect(),
+            t.magenta,
+            fmt::size(g.rss),
+            format!(" · its {} process{}", g.procs, if g.procs == 1 { "" } else { "es" }),
+        ),
+        ("disk ", tail(sw).map(|h| h.2 as f32 / io_max).collect(), t.blue, fmt::rate(io_now), disk_detail),
+    ];
+    // Where the multi-row charts go, drawn once the lines are.
+    let mut charts: Vec<(u16, Vec<f32>, Color)> = Vec::new();
+    for (label, vals, color, now, detail) in graphs {
+        if gh > 1 {
+            lines.push(Line::from(vec![sp(label, dim), sp(now, Style::new()), sp(detail, dim)]));
+            charts.push((lines.len() as u16, vals, color));
+            lines.extend((0..gh).map(|_| Line::from("")));
+        } else {
+            lines.push(Line::from(vec![
+                sp(label, dim),
+                sp(spark(vals.into_iter(), sw), t.fg(color)),
+                sp(format!("  {now}"), Style::new()),
+                sp(detail, dim),
+            ]));
+        }
+    }
+    lines.push(Line::from(net_line(t, g)));
+    lines.push(Line::from(""));
     if g.kind != GroupKind::Host {
         // One line: the tree below has the processes in full.
         lines.push(Line::from(vec![
             sp("cmd  ", dim),
             sp(fmt::fit(&g.cmd, w.saturating_sub(5)).trim_end().to_string(), Style::new()),
         ]));
+        // The namespaces in full, over as many lines as they take.
         let (rel, ids) = ns_lines(g, &app.snap.containers.groups);
-        lines.push(Line::from(vec![
-            sp("ns   ", dim),
-            sp(fmt::fit(&rel, w.saturating_sub(5)).trim_end().to_string(), Style::new()),
-        ]));
+        for (i, part) in fmt::wrap_words(&rel, w.saturating_sub(5).max(10)).into_iter().enumerate() {
+            lines.push(Line::from(vec![sp(if i == 0 { "ns   " } else { "     " }, dim), sp(part, Style::new())]));
+        }
         if !ids.is_empty() {
-            lines.push(Line::from(vec![
-                sp("     ", dim),
-                sp(fmt::fit(&ids, w.saturating_sub(5)).trim_end().to_string(), dim),
-            ]));
+            for part in fmt::wrap_words(&ids, w.saturating_sub(5).max(10)) {
+                lines.push(Line::from(vec![sp("     ", dim), sp(part, dim)]));
+            }
         }
         lines.push(Line::from(""));
     }
-    // As wide as the panel leaves after the label and the values.
-    let sw = w.saturating_sub(5 + 40).clamp(10, 60);
-    let tail = |n: usize| g.history.iter().skip(g.history.len().saturating_sub(n));
-    // CPU and disk scaled to the group's own peak, so a quiet one still
-    // shows its shape; memory to the machine's, so a flat line looks flat.
-    let cpu_max = g.history.iter().map(|h| h.0).fold(5.0f32, f32::max);
-    let cpu_peak = g.history.iter().map(|h| h.0).fold(g.cpu, f32::max);
-    let ram = (app.snap.mem.total.max(1)) as f32;
-    let io_max = g.history.iter().map(|h| h.2).fold(1.0, f64::max) as f32;
-    let io_now = g.read_bps.unwrap_or(0.0) + g.write_bps.unwrap_or(0.0);
-    let io_peak = g.history.iter().map(|h| h.2).fold(io_now, f64::max);
-    lines.push(Line::from(vec![
-        sp("cpu  ", dim),
-        sp(spark(tail(sw).map(|h| h.0 / cpu_max), sw), t.fg(t.green)),
-        sp(format!("  {:.0}%", g.cpu), Style::new()),
-        sp(format!(" · peak {cpu_peak:.0}%"), dim),
-    ]));
-    // RSS of the group's own processes: a browser's main process outside
-    // its sandbox is not in it, so the main screen's TOP RSS (every
-    // process of that name) can be larger.
-    lines.push(Line::from(vec![
-        sp("rss  ", dim),
-        sp(spark(tail(sw).map(|h| h.1 as f32 / ram), sw), t.fg(t.magenta)),
-        sp(format!("  {}", fmt::size(g.rss)), Style::new()),
-        sp(format!(" · its {} process{}", g.procs, if g.procs == 1 { "" } else { "es" }), dim),
-    ]));
-    lines.push(Line::from(vec![
-        sp("disk ", dim),
-        sp(spark(tail(sw).map(|h| h.2 as f32 / io_max), sw), t.fg(t.blue)),
-        sp(format!("  {}", fmt::rate(io_now)), Style::new()),
-        sp(
-            match (g.read_bps, g.write_bps) {
-                (None, None) => String::new(),
-                (r, wr) => format!(
-                    " · peak {} · r {} w {}",
-                    fmt::rate(io_peak),
-                    fmt::bytes(r.unwrap_or(0.0)),
-                    fmt::bytes(wr.unwrap_or(0.0))
-                ),
-            },
-            dim,
-        ),
-    ]));
-    lines.push(Line::from(net_line(t, g)));
-    lines.push(Line::from(""));
     let rows = tree(g);
     let head = if g.kind == GroupKind::Host { "BUSIEST PROCESSES" } else { "PROCESSES" };
     let mut h = vec![sp(head, dim)];
@@ -394,9 +438,23 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
     let fixed = lines.len();
     for (i, l) in lines.into_iter().enumerate() {
         if i as u16 >= inner.height {
-            return;
+            break;
         }
         put_row(buf, inner, i as u16, &l);
+    }
+    for (y, vals, color) in charts {
+        let h = gh.min(inner.height.saturating_sub(y));
+        let area = Rect { x: inner.x + 5, y: inner.y + y, width: sw as u16, height: h };
+        // The track under the chart, so an idle group shows a baseline.
+        for x in 0..area.width {
+            if let Some(c) = buf.cell_mut((area.x + x, area.y + h.saturating_sub(1))) {
+                c.set_char('▁').set_fg(t.track);
+            }
+        }
+        area_chart(buf, area, &vals, t.fg(color));
+    }
+    if fixed as u16 >= inner.height {
+        return;
     }
     // The tree, scrolled to keep the selected process in view.
     let room = (inner.height as usize).saturating_sub(fixed);
@@ -416,9 +474,24 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
         }
         let cpu = if row.cpu >= 0.95 { format!("{:>5.0}%", row.cpu) } else { String::new() };
         let lead = format!("{}{} ", row.prefix, row.pid);
-        let cw = w.saturating_sub(fmt::width(&lead) + cpu.len());
+        let times = if row.count > 1 { format!(" ×{}", row.count) } else { String::new() };
+        let cw = w.saturating_sub(fmt::width(&lead) + cpu.len() + times.len());
         let style = if picked { Style::new().fg(t.sel_fg) } else { Style::new() };
-        put_row(buf, inner, y, &Line::from(vec![sp(lead, dim), sp(fmt::fit(&row.cmd, cw), style), sp(cpu, dim)]));
+        let cmd = fmt::fit(&row.cmd, cw);
+        let cmd = if row.count > 1 { cmd.trim_end().to_string() } else { cmd };
+        let pad = " ".repeat(cw.saturating_sub(fmt::width(&cmd)));
+        put_row(
+            buf,
+            inner,
+            y,
+            &Line::from(vec![
+                sp(lead, dim),
+                sp(cmd, style),
+                sp(times, t.fg(t.yellow)),
+                sp(pad, Style::new()),
+                sp(cpu, dim),
+            ]),
+        );
     }
     if rows.len() > scroll + room {
         panel_note(buf, area, t, &format!("{} more", rows.len() - scroll - room));
@@ -555,6 +628,29 @@ mod tests {
         };
         let rows: Vec<String> = tree(&g).iter().map(|r| format!("{}{} {}", r.prefix, r.pid, r.cmd)).collect();
         assert_eq!(rows, vec!["10 bwrap", "└ 11 cargo", "  ├ 12 rustc a", "  └ 13 rustc b"]);
+    }
+
+    #[test]
+    fn same_siblings_are_one_row() {
+        let m = |pid, ppid, cmd: &str| Member { pid, ppid, cmd: cmd.into(), cpu: 1.0 };
+        let mut members = vec![m(10, 1, "nginx: master"), m(11, 10, "nginx: worker process is shutting down")];
+        members.extend((20..52).map(|p| m(p, 10, "nginx: worker process")));
+        // A worker with a child of its own keeps its row.
+        members.extend([m(60, 10, "nginx: worker process"), m(61, 60, "sh -c x"), m(70, 10, "nginx: cache manager")]);
+        let g = Group { kind: GroupKind::Docker, members, ..Default::default() };
+        let rows: Vec<String> =
+            tree(&g).iter().map(|r| format!("{}{} {} ×{} {}", r.prefix, r.pid, r.cmd, r.count, r.cpu)).collect();
+        assert_eq!(
+            rows,
+            vec![
+                "10 nginx: master ×1 1",
+                "├ 11 nginx: worker process is shutting down ×1 1",
+                "├ 20 nginx: worker process ×32 32",
+                "├ 60 nginx: worker process ×1 1",
+                "│ └ 61 sh -c x ×1 1",
+                "└ 70 nginx: cache manager ×1 1",
+            ]
+        );
     }
 
     #[test]

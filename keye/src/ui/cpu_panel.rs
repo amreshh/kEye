@@ -281,7 +281,7 @@ fn draw_hot_strip(buf: &mut Buffer, inner: Rect, y: u16, plot: Rect, t: &Theme, 
 /// right edge, in eighth blocks: a cell's colour is the part its top-most
 /// filled level belongs to. Returns which cells are filled, by row from the
 /// bottom.
-fn draw_stack(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], colors: [Color; 3]) -> Vec<Vec<bool>> {
+fn draw_stack(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], colors: [Color; 3], top: f32) -> Vec<Vec<bool>> {
     let (w, h) = (plot.width as usize, plot.height as usize);
     let mut busy = vec![vec![false; w]; h];
     let levels = (h * 8) as f32;
@@ -293,7 +293,7 @@ fn draw_stack(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], colors: [Color; 3
             .iter()
             .map(|p| {
                 acc += p.max(0.0);
-                ((acc.min(100.0) / 100.0 * levels).round() as usize).min(h * 8)
+                ((acc.min(top) / top * levels).round() as usize).min(h * 8)
             })
             .collect();
         let top = bounds[2];
@@ -324,9 +324,9 @@ fn draw_stack(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], colors: [Color; 3
 /// header's CPU %; iowait, which Linux counts as idle, as a line at its
 /// own level where the stack leaves room. Returns the cells the stack
 /// filled, as [`draw_stack`] does.
-fn draw_total(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], t: &Theme) -> Vec<Vec<bool>> {
+fn draw_total(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], t: &Theme, top: f32) -> Vec<Vec<bool>> {
     let usage: Vec<[f32; 3]> = cols.iter().map(|v| [v[0], v[1], 0.0]).collect();
-    let busy = draw_stack(buf, plot, &usage, [t.green, t.green_dim, t.green_dim]);
+    let busy = draw_stack(buf, plot, &usage, [t.green, t.green_dim, t.green_dim], top);
     let (w, h) = (plot.width as usize, plot.height as usize);
     let cols = &cols[cols.len().saturating_sub(w)..];
     let x0 = w - cols.len();
@@ -334,7 +334,7 @@ fn draw_total(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], t: &Theme) -> Vec
         if v[2] < 1.0 {
             continue;
         }
-        let (row, glyph) = marker(v[2], h);
+        let (row, glyph) = marker(v[2], h, top);
         if !busy[row][x0 + i]
             && let Some(cell) = buf.cell_mut((plot.x + (x0 + i) as u16, plot.y + (h - 1 - row) as u16))
         {
@@ -346,8 +346,8 @@ fn draw_total(buf: &mut Buffer, plot: Rect, cols: &[[f32; 3]], t: &Theme) -> Vec
 
 /// Where a value's marker goes in a graph `h` rows high: its row from the
 /// bottom, and the glyph for where in that row it falls.
-fn marker(pct: f32, h: usize) -> (usize, char) {
-    let y = pct.clamp(0.0, 100.0) / 100.0 * h as f32;
+fn marker(pct: f32, h: usize, top: f32) -> (usize, char) {
+    let y = pct.clamp(0.0, top) / top * h as f32;
     let row = (y.floor() as usize).min(h.saturating_sub(1));
     let frac = y - row as f32;
     let glyph = if frac > 0.75 {
@@ -487,18 +487,23 @@ fn strip_and_graph(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu
     let gw = (inner.width - GUTTER).min(HISTORY as u16);
     let plot = Rect { x: inner.x + GUTTER, y: inner.y + y + 1, width: gw, height: rows };
     draw_hot_strip(buf, inner, inner.y + y, plot, t, c, win);
-    y_axis(buf, inner.x, plot, t);
     let w = gw as usize;
+    // The total graph zooms in on a quiet machine; spread keeps 0-100.
+    let top = match view {
+        CpuView::Spread => 100.0,
+        _ => scale_top(&total_cols(c, win, w)),
+    };
+    y_axis(buf, inner.x, plot, t, top);
     let (user, system, iowait, busiest) = (('█', t.green), ('█', t.green_dim), ('─', t.blue), ('─', t.yellow));
     let legends: Vec<Vec<((char, Color), &str)>> = match view {
         CpuView::Spread => {
             let cols = spread_cols(c, win, w);
             let stack: Vec<[f32; 3]> = cols.iter().map(|v| [v[0], (v[1] - v[0]).max(0.0), 0.0]).collect();
-            let mut busy = draw_stack(buf, plot, &stack, [t.green, t.green_dim, t.green_dim]);
+            let mut busy = draw_stack(buf, plot, &stack, [t.green, t.green_dim, t.green_dim], top);
             // The busiest CPU as a line where the bands leave room.
             let x0 = w - cols.len();
             for (i, v) in cols.iter().enumerate() {
-                let (row, glyph) = marker(v[2], rows as usize);
+                let (row, glyph) = marker(v[2], rows as usize, top);
                 if !busy[row][x0 + i] && v[2] > v[1] {
                     busy[row][x0 + i] = true;
                     if let Some(cell) = buf.cell_mut((plot.x + (x0 + i) as u16, plot.y + rows - 1 - row as u16)) {
@@ -512,7 +517,7 @@ fn strip_and_graph(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu
             ]
         }
         _ => {
-            draw_total(buf, plot, &total_cols(c, win, w), t);
+            draw_total(buf, plot, &total_cols(c, win, w), t, top);
             vec![
                 vec![(user, "user"), (system, "system"), (iowait, "iowait")],
                 vec![(user, "usr"), (system, "sys"), (iowait, "io")],
@@ -572,12 +577,21 @@ fn draw_legend(buf: &mut Buffer, inner: Rect, plot: Rect, t: &Theme, legends: &[
     }
 }
 
-/// `100`, `50` and `0` left of a percent graph.
-fn y_axis(buf: &mut Buffer, x: u16, plot: Rect, t: &Theme) {
+/// The top of the total graph: the smallest of 10, 25, 50 and 100 percent
+/// that holds the window's highest column (user and system, or iowait),
+/// so an idle machine's 3% is not a line along the bottom.
+fn scale_top(cols: &[[f32; 3]]) -> f32 {
+    let peak = cols.iter().map(|v| (v[0] + v[1]).max(v[2])).fold(0.0f32, f32::max);
+    [10.0, 25.0, 50.0].into_iter().find(|&s| peak <= s).unwrap_or(100.0)
+}
+
+/// The top, half and `0` left of a percent graph: `100`, `50`, `0`.
+fn y_axis(buf: &mut Buffer, x: u16, plot: Rect, t: &Theme, top: f32) {
     let h = plot.height;
-    let mut labels = vec![(0u16, "100"), (h - 1, "0")];
+    let (full, half) = (format!("{top:.0}"), format!("{:.0}", top / 2.0));
+    let mut labels = vec![(0u16, full.as_str()), (h - 1, "0")];
     if h >= 5 {
-        labels.push(((h - 1) / 2, "50"));
+        labels.push(((h - 1) / 2, half.as_str()));
     }
     for (row, l) in labels {
         put(buf, x, plot.y + row, GUTTER, &Line::from(sp(format!("{l:>3} "), t.fg(t.dim))));
@@ -811,6 +825,7 @@ mod tests {
             area,
             &[[25.0, 25.0, 25.0], [10.0, 0.0, 0.0]],
             [Color::Green, Color::Red, Color::Blue],
+            100.0,
         );
         assert_eq!(text(&buf), ["▄ ", "█▂"]);
         assert_eq!((buf[(0, 1)].fg, buf[(0, 0)].fg), (Color::Red, Color::Blue));
@@ -823,24 +838,35 @@ mod tests {
         let area = Rect::new(0, 0, 1, 4);
         let mut buf = Buffer::empty(area);
         // An idle machine waiting on a disk: 0% busy, 50% iowait.
-        let busy = draw_total(&mut buf, area, &[[0.0, 0.0, 50.0]], &t);
+        let busy = draw_total(&mut buf, area, &[[0.0, 0.0, 50.0]], &t, 100.0);
         assert!(busy.iter().all(|row| !row[0]), "nothing is busy");
         assert_eq!(text(&buf), [" ", "▁", " ", " "]);
         assert_eq!(buf[(0, 1)].fg, t.blue);
         // Busy 50% too: the stack stops at the header's 50%, iowait is no
         // longer added on top of it.
         let mut buf = Buffer::empty(area);
-        draw_total(&mut buf, area, &[[40.0, 10.0, 50.0]], &t);
+        draw_total(&mut buf, area, &[[40.0, 10.0, 50.0]], &t, 100.0);
         assert_eq!(text(&buf), [" ", "▁", "█", "█"]);
         assert_eq!((buf[(0, 1)].fg, buf[(0, 2)].fg), (t.blue, t.green_dim));
     }
 
     #[test]
     fn markers_sit_where_the_value_is() {
-        assert_eq!(marker(100.0, 7), (6, '▔'));
-        assert_eq!(marker(50.0, 7), (3, '─'));
-        assert_eq!(marker(45.0, 7), (3, '▁'));
-        assert_eq!(marker(0.0, 7), (0, '▁'));
+        assert_eq!(marker(100.0, 7, 100.0), (6, '▔'));
+        assert_eq!(marker(50.0, 7, 100.0), (3, '─'));
+        assert_eq!(marker(45.0, 7, 100.0), (3, '▁'));
+        assert_eq!(marker(0.0, 7, 100.0), (0, '▁'));
+        assert_eq!(marker(5.0, 7, 10.0), (3, '─'));
+    }
+
+    #[test]
+    fn a_quiet_machine_zooms_the_graph_in() {
+        assert_eq!(scale_top(&[]), 10.0);
+        assert_eq!(scale_top(&[[2.0, 1.0, 0.0], [4.0, 4.0, 0.0]]), 10.0);
+        assert_eq!(scale_top(&[[2.0, 1.0, 0.0], [20.0, 4.0, 0.0]]), 25.0);
+        // iowait counts, as its line has to fit.
+        assert_eq!(scale_top(&[[2.0, 1.0, 40.0]]), 50.0);
+        assert_eq!(scale_top(&[[60.0, 30.0, 0.0]]), 100.0);
     }
 
     #[test]
@@ -850,8 +876,9 @@ mod tests {
         use crate::ui::testing::{demo_app, key, screen};
         let mut app = demo_app();
         let out = screen(&mut app, 172, 41);
-        // No header row: the legend is on the graph's top row, at 100.
-        assert!(out.lines().any(|l| l.contains("│ 100 ") && l.contains("█ user  █ system  ─ iowait")), "{out}");
+        // No header row: the legend is on the graph's top row, at its top
+        // (25: the demo is quiet).
+        assert!(out.lines().any(|l| l.contains("│  25 ") && l.contains("█ user  █ system  ─ iowait")), "{out}");
         assert!(!out.contains("TOTAL CPU") && !out.contains("hottest now") && !out.contains("cpu 5"), "{out}");
         assert!(out.contains("CCD0  ▁") && out.contains("core 5"), "{out}");
         // The spread view says what its bands are, in the same place.

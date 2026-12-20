@@ -85,9 +85,9 @@ pub enum MirrorStyle {
     Reverse,
 }
 
-/// The colours.
+/// The colours: kEye's own three, and well-known schemes (`T` picks one).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ThemeName {
     /// The mockup's, for dark backgrounds.
     #[default]
@@ -98,6 +98,63 @@ pub enum ThemeName {
     /// White on black with bright colours.
     #[serde(alias = "high-contrast")]
     Contrast,
+    #[serde(alias = "catppuccin")]
+    CatppuccinMocha,
+    CatppuccinLatte,
+    Dracula,
+    Nord,
+    #[serde(alias = "gruvbox")]
+    GruvboxDark,
+    GruvboxLight,
+    TokyoNight,
+    OneDark,
+    #[serde(alias = "solarized")]
+    SolarizedDark,
+    SolarizedLight,
+    Kanagawa,
+    Everforest,
+}
+
+impl ThemeName {
+    /// Every theme, in the order `T` cycles them.
+    pub const ALL: [ThemeName; 15] = [
+        ThemeName::Default,
+        ThemeName::Light,
+        ThemeName::Contrast,
+        ThemeName::CatppuccinMocha,
+        ThemeName::CatppuccinLatte,
+        ThemeName::Dracula,
+        ThemeName::Nord,
+        ThemeName::GruvboxDark,
+        ThemeName::GruvboxLight,
+        ThemeName::TokyoNight,
+        ThemeName::OneDark,
+        ThemeName::SolarizedDark,
+        ThemeName::SolarizedLight,
+        ThemeName::Kanagawa,
+        ThemeName::Everforest,
+    ];
+
+    /// The name `theme =` takes.
+    pub fn key(self) -> &'static str {
+        match self {
+            ThemeName::Default => "default",
+            ThemeName::Light => "light",
+            ThemeName::Contrast => "contrast",
+            ThemeName::CatppuccinMocha => "catppuccin-mocha",
+            ThemeName::CatppuccinLatte => "catppuccin-latte",
+            ThemeName::Dracula => "dracula",
+            ThemeName::Nord => "nord",
+            ThemeName::GruvboxDark => "gruvbox-dark",
+            ThemeName::GruvboxLight => "gruvbox-light",
+            ThemeName::TokyoNight => "tokyo-night",
+            ThemeName::OneDark => "one-dark",
+            ThemeName::SolarizedDark => "solarized-dark",
+            ThemeName::SolarizedLight => "solarized-light",
+            ThemeName::Kanagawa => "kanagawa",
+            ThemeName::Everforest => "everforest",
+        }
+    }
 }
 
 /// Whose background the screen has.
@@ -333,6 +390,97 @@ pub fn parse(text: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
+/// Changes the config file at `path` with `change`, which gets its text
+/// (a one-line header if there is no file yet) and returns the new text,
+/// or why it can't. The new text replaces the file in one rename, with
+/// the old file's owner and mode; under sudo a new file goes to the
+/// invoking user.
+pub fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+    // A symlinked keye.toml (dotfiles) is written where it points, so the
+    // rename below replaces the file and not the link.
+    let resolved = fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
+    let existed = path.exists();
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            "# kEye config. Every key is optional; see keye.example.toml.\n".to_string()
+        }
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    let new = change(&text)?;
+    if new == text {
+        return Ok(());
+    }
+    // The folders this creates, and only those, go to the sudo invoker:
+    // never one that was there (`/etc`).
+    let mut created: Vec<&Path> = Vec::new();
+    if let Some(dir) = path.parent() {
+        created = dir.ancestors().take_while(|d| !d.as_os_str().is_empty() && !d.exists()).collect();
+        fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension("toml.keye-new");
+    fs::write(&tmp, &new).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    if existed && let Ok(meta) = fs::metadata(path) {
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
+    } else if let Some((uid, gid)) = users::invoking_ids() {
+        let _ = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
+        for dir in created {
+            let _ = std::os::unix::fs::chown(dir, Some(uid), Some(gid));
+        }
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("saving {}: {e}", path.display()))
+}
+
+/// `text` with `theme = "<name>"` under `[ui]`: the line that sets it
+/// changed in place (its comment kept, at the same column where it fits),
+/// else a line after `[ui]`, else a new `[ui]` table at the end.
+pub fn set_theme(text: &str, name: ThemeName) -> Result<String, String> {
+    parse(text).map_err(|e| format!("keye.toml has an error to fix first: {e}"))?;
+    let line = format!("theme = \"{}\"", name.key());
+    let lines: Vec<&str> = text.lines().collect();
+    let code = |l: &str| l.split('#').next().unwrap_or("").trim().to_string();
+    let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    match lines.iter().position(|l| code(l) == "[ui]") {
+        Some(h) => {
+            let end = lines[h + 1..].iter().position(|l| code(l).starts_with('[')).map_or(lines.len(), |e| h + 1 + e);
+            let key_at = (h + 1..end)
+                .find(|&i| code(lines[i]).strip_prefix("theme").is_some_and(|rest| rest.trim_start().starts_with('=')));
+            match key_at {
+                Some(k) => {
+                    // A name has no '#', so the first one starts the comment.
+                    let old = lines[k];
+                    out[k] = match old.find('#') {
+                        Some(c) => {
+                            let indent = &old[..old.len() - old.trim_start().len()];
+                            let pad = c.saturating_sub(indent.len() + line.len()).max(1);
+                            format!("{indent}{line}{}{}", " ".repeat(pad), &old[c..])
+                        }
+                        None => format!("{}{line}", &old[..old.len() - old.trim_start().len()]),
+                    };
+                }
+                None => out.insert(h + 1, line),
+            }
+        }
+        None => {
+            if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            out.push("[ui]".into());
+            out.push(line);
+        }
+    }
+    let mut new = out.join("\n");
+    new.push('\n');
+    // Never write a file kEye could not read back.
+    match parse(&new) {
+        Ok(cfg) if cfg.ui.theme == name => Ok(new),
+        _ => Err("could not set it safely; set theme under [ui] in keye.toml by hand".into()),
+    }
+}
+
 /// Parses ages such as "7d", "12h", "30m" or "90s".
 pub fn parse_age(s: &str) -> Option<Duration> {
     let s = s.trim();
@@ -372,6 +520,59 @@ pub fn tilde(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_go_through_a_symlink_to_the_file() {
+        let dir = std::env::temp_dir().join(format!("keye-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let real = dir.join("dotfiles/keye.toml");
+        fs::write(&real, "[ui]\ntheme = \"nord\"\n").unwrap();
+        let link = dir.join("keye.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        edit(&link, |t| set_theme(t, ThemeName::Dracula)).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+        assert!(fs::read_to_string(&real).unwrap().contains("theme = \"dracula\""));
+        // A new file in a new folder: the folder is made.
+        edit(&dir.join("new/keye.toml"), |t| set_theme(t, ThemeName::Nord)).unwrap();
+        assert!(dir.join("new/keye.toml").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_theme_edits_ui_in_place() {
+        // The line that sets it: the comment stays at its column.
+        let text = "[ui]\ntheme = \"default\"     # colours\nmirror = \"blocks\"\n";
+        let new = set_theme(text, ThemeName::Nord).unwrap();
+        assert_eq!(new, "[ui]\ntheme = \"nord\"        # colours\nmirror = \"blocks\"\n");
+        // A long name pushes the comment along by a space.
+        let new = set_theme(text, ThemeName::CatppuccinMocha).unwrap();
+        assert!(new.contains("theme = \"catppuccin-mocha\" # colours\n"), "{new}");
+        // [ui] without theme, and theme in another table left alone.
+        let text = "[ui]\nmirror = \"blocks\"\n\n[detection]\nenabled = true\n";
+        let new = set_theme(text, ThemeName::Dracula).unwrap();
+        assert!(new.starts_with("[ui]\ntheme = \"dracula\"\nmirror"), "{new}");
+        // No [ui] at all.
+        let new = set_theme("[detection]\nenabled = false\n", ThemeName::GruvboxLight).unwrap();
+        assert!(new.ends_with("enabled = false\n\n[ui]\ntheme = \"gruvbox-light\"\n"), "{new}");
+        assert!(!parse(&new).unwrap().detection.enabled);
+    }
+
+    #[test]
+    fn set_theme_never_breaks_the_file() {
+        assert!(set_theme("[ui\n", ThemeName::Nord).is_err(), "an error to fix first");
+        // A dotted key can't take a [ui] table after it: refused, not written.
+        assert!(set_theme("ui.theme = \"light\"\n", ThemeName::Nord).is_err());
+    }
+
+    #[test]
+    fn every_theme_name_parses_back() {
+        for n in ThemeName::ALL {
+            let cfg = parse(&format!("[ui]\ntheme = \"{}\"", n.key())).unwrap();
+            assert_eq!(cfg.ui.theme, n);
+        }
+        assert_eq!(parse("[ui]\ntheme = \"gruvbox\"").unwrap().ui.theme, ThemeName::GruvboxDark);
+    }
 
     /// The example from the handoff.
     const EXAMPLE: &str = r#"

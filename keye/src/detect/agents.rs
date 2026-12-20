@@ -297,6 +297,11 @@ fn expected_place(path: &str, home: Option<&str>, agent: &str) -> bool {
         return true;
     }
     let Some(rel) = home.and_then(|h| path.strip_prefix(h)).and_then(|r| r.strip_prefix('/')) else { return false };
+    own_place(rel, agent)
+}
+
+/// `rel`, a path in the home folder, is the agent's own or its tools'.
+fn own_place(rel: &str, agent: &str) -> bool {
     if TOOL_DIRS.iter().any(|d| rel == *d || rel.starts_with(&format!("{d}/"))) {
         return true;
     }
@@ -309,6 +314,22 @@ fn expected_place(path: &str, home: Option<&str>, agent: &str) -> bool {
     [".config/", ".local/share/", ".local/state/"].iter().any(|p| {
         rel.strip_prefix(p).is_some_and(|r| r.split('/').next().unwrap_or("").to_ascii_lowercase().contains(&name))
     })
+}
+
+/// The folders in `home` (and its .config, .local/share, .local/state)
+/// that are the agent's own or its tools' ([`own_place`]).
+fn own_dirs(home: &Path, agent: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for sub in ["", ".config", ".local/share", ".local/state"] {
+        let Ok(rd) = std::fs::read_dir(home.join(sub)) else { continue };
+        for e in rd.flatten() {
+            let rel = Path::new(sub).join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) && own_place(&rel.to_string_lossy(), agent) {
+                out.push(e.path());
+            }
+        }
+    }
+    out
 }
 
 /// A file name that holds secrets, not an example of one.
@@ -843,6 +864,17 @@ impl Engine {
                         .map(|(_, h)| h.to_string_lossy().into_owned()),
                     ..Default::default()
                 };
+                // The kernel names only a file's nearest folders, so a deep
+                // path is told from a folder whose inode is known: the
+                // agent's own and its tools', or a write to
+                // ~/.claude/projects/x/memory/y would show as ~/…/x/memory/y.
+                if let Some(h) = &s.home {
+                    for d in own_dirs(Path::new(h), &s.agent) {
+                        if let Ok(m) = std::fs::metadata(&d) {
+                            self.anchors.insert(m.ino(), d.to_string_lossy().into_owned());
+                        }
+                    }
+                }
             }
             s.ended = None;
             if s.project_at.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
@@ -1301,6 +1333,27 @@ mod tests {
     }
 
     #[test]
+    fn own_dirs_are_the_expected_places() {
+        let home = std::env::temp_dir().join(format!("keye-own-dirs-{}", std::process::id()));
+        for d in [".claude/projects", ".cache", "Documents", ".config/Cursor", ".config/fish"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join(".claude.json"), "{}").unwrap();
+        let names = |agent: &str| {
+            let mut v: Vec<String> = own_dirs(&home, agent)
+                .iter()
+                .map(|p| p.strip_prefix(&home).unwrap().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        // Folders only: ~/.claude.json is a file, found by its own name.
+        assert_eq!(names("claude-code"), [".cache", ".claude"]);
+        assert_eq!(names("cursor"), [".cache", ".config/Cursor"]);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn agents_by_name_program_or_script() {
         let p = |comm: &str, cmd: &str| Proc { comm: comm.into(), cmd: cmd.into(), ..Default::default() };
         let names = vec!["claude".to_string(), "codex".to_string(), "cursor".to_string()];
@@ -1324,6 +1377,7 @@ mod tests {
         const SHELL: u32 = 5_000_200;
         const HOME: u64 = 9_000_000_100;
         const PROJECT: u64 = 9_000_000_200;
+        const AWS: u64 = 9_000_000_002;
 
         fn inputs(events: Vec<SecEvent>, file_counts: HashMap<u32, (u64, u64)>) -> Inputs<'static> {
             Inputs {
@@ -1353,6 +1407,12 @@ mod tests {
         }
 
         fn file(pid: u32, comm: &str, op: u8, kind: u8, inos: &[u64], names: &[&str]) -> SecEvent {
+            file_at(pid, comm, op, kind, 0, inos, names)
+        }
+
+        /// A file event the kernel matched to a watched place `level`
+        /// folders up.
+        fn file_at(pid: u32, comm: &str, op: u8, kind: u8, level: u8, inos: &[u64], names: &[&str]) -> SecEvent {
             SecEvent::File {
                 ts: 99 * S,
                 pid,
@@ -1360,7 +1420,7 @@ mod tests {
                 comm: comm.into(),
                 op,
                 kind,
-                level: 0,
+                level,
                 inos: inos.to_vec(),
                 names: names.iter().map(|n| n.to_string()).collect(),
                 flags: 0,
@@ -1397,6 +1457,17 @@ mod tests {
             s.home = Some("/home/dev".into());
             e.anchors.insert(HOME, "/home/dev".into());
             e.anchors.insert(PROJECT, "/home/dev/src/keye".into());
+            // Watched secrets: ~/.aws, and /root/.ssh on another btrfs
+            // subvolume, where its inode number is the same as /home/dev's.
+            let secret = |path: &str| crate::detect::files::Watched {
+                path: path.into(),
+                kind: watch::SECRET,
+                technique: "T1552.001",
+                home_uid: None,
+            };
+            e.places = vec![secret("/home/dev/.aws"), secret("/root/.ssh")];
+            e.inodes.by_ino.insert(AWS, vec![0]);
+            e.inodes.by_ino.insert(HOME, vec![1]);
             e.agents.last = Some(Instant::now() - Duration::from_secs(1));
             let conn = |pid, peer: &str, remote: &str, tx: f64, rx: f64| Conn {
                 pid,
@@ -1422,14 +1493,19 @@ mod tests {
                 exec(5_000_310, A, "sudo", &["sudo", "rm", "-rf", "/home/dev/other"]),
                 exec(5_000_311, 5_000_310, "rm", &["rm", "-rf", "/home/dev/other"]),
                 SecEvent::Exit { ts: 99 * S, pid: 5_000_310, code: 1 << 8 },
-                file(
+                // Read by one of claude's threads, which has a name of its own.
+                file_at(
                     A,
-                    "claude",
+                    "Bun Pool 15",
                     file_op::READ,
                     watch::SECRET,
-                    &[9_000_000_001, 9_000_000_002, HOME],
+                    1,
+                    &[9_000_000_001, AWS, HOME],
                     &["credentials", ".aws", "dev"],
                 ),
+                // The kernel sees /root/.ssh's number one folder up; the
+                // names say it is /home/dev: not a secret.
+                file_at(A, "claude", file_op::READ, watch::SECRET, 1, &[9_000_000_012, HOME], &[".claude.json", "dev"]),
                 file(A, "claude", file_op::READ, watch::DOTENV, &[9_000_000_003, PROJECT], &[".env", "keye"]),
                 file(A, "claude", file_op::READ, watch::DOTENV, &[9_000_000_004, PROJECT], &[".env.example", "keye"]),
                 file(A, "claude", file_op::READ, 0, &[9_000_000_005, PROJECT], &["Cargo.toml", "keye"]),
@@ -1473,6 +1549,7 @@ mod tests {
             }
             // Build output is counted, not listed.
             assert!(!rows.iter().any(|r| r.1.contains("out.o")), "{rows:#?}");
+            assert!(!rows.iter().any(|r| r.1.contains(".claude.json")), "not a secret read: {rows:#?}");
             let alerts: Vec<(&str, Severity, &str)> =
                 snap.agents.alerts.iter().map(|a| (a.rule.as_str(), a.severity, a.reason.as_str())).collect();
             for want in [
@@ -1488,6 +1565,8 @@ mod tests {
             assert!(
                 alerts.iter().any(|a| a.0 == "upload-unknown-host" && a.2.ends_with("to paste.example (not allowed)"))
             );
+            let secret = snap.agents.alerts.iter().find(|a| a.reason.contains(".aws")).unwrap();
+            assert_eq!(secret.name, "claude", "the process, not its thread");
             // crates.io is where code comes from; the rm under sudo is the sudo's.
             assert_eq!(alerts.len(), 7, "{alerts:#?}");
             assert_eq!(s.scope, Scope::Out(7));

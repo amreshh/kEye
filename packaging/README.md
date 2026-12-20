@@ -24,9 +24,7 @@ package, so that it sorts before `1.2.3`; the file keeps `-rc1`.
 `MAINTAINER` sets the Maintainer field. [`deb/preinst`](deb/preinst) and
 [`deb/postinst`](deb/postinst) carry the capabilities over an upgrade.
 
-CI builds it on every run, installs it on the runner, upgrades it over
-itself to check the capabilities stay, and attaches it to each release
-with its SHA-256.
+CI doesn't build it for now: releases have only the binary's tarball.
 
 ## Arch Linux (AUR)
 

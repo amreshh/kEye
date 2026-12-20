@@ -55,18 +55,28 @@ fn kind_style(t: &Theme, k: TimelineKind) -> Style {
     }
 }
 
-/// The timeline rows the filter keeps.
-pub fn timeline<'a>(app: &App, s: &'a AgentSession) -> Vec<&'a TimelineRow> {
+/// The timeline rows the filter keeps, newest first, a repeat folded
+/// into its newest row with how many there were: an agent reads
+/// `.git/HEAD` every few seconds, and that is one row, `×15`.
+pub fn timeline<'a>(app: &App, s: &'a AgentSession) -> Vec<(&'a TimelineRow, usize)> {
     let f = app.agent_filter.to_lowercase();
-    s.timeline
-        .iter()
-        .filter(|r| {
-            f.is_empty()
-                || r.detail.to_lowercase().contains(&f)
-                || r.kind.label().contains(&f)
-                || r.result.to_lowercase().contains(&f)
-        })
-        .collect()
+    let mut out: Vec<(&TimelineRow, usize)> = Vec::new();
+    let mut at: std::collections::HashMap<(&str, &str, &str), usize> = std::collections::HashMap::new();
+    for r in s.timeline.iter().filter(|r| {
+        f.is_empty()
+            || r.detail.to_lowercase().contains(&f)
+            || r.kind.label().contains(&f)
+            || r.result.to_lowercase().contains(&f)
+    }) {
+        match at.get(&(r.kind.label(), r.detail.as_str(), r.result.as_str())) {
+            Some(&i) if out[i].0.mark == r.mark => out[i].1 += 1,
+            _ => {
+                at.insert((r.kind.label(), &r.detail, &r.result), out.len());
+                out.push((r, 1));
+            }
+        }
+    }
+    out
 }
 
 pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
@@ -303,7 +313,7 @@ fn timeline_panel(buf: &mut Buffer, area: Rect, app: &App, s: &AgentSession) {
     }
     let rows = timeline(app, s);
     let w = inner.width as usize;
-    let result_w = rows.iter().map(|r| fmt::width(&r.result)).max().unwrap_or(6).clamp(6, 16);
+    let result_w = rows.iter().map(|(r, _)| fmt::width(&r.result)).max().unwrap_or(6).clamp(6, 16);
     let detail_w = w.saturating_sub(8 + 2 + 5 + 2 + 1 + result_w).max(10);
     put_row(
         buf,
@@ -318,11 +328,17 @@ fn timeline_panel(buf: &mut Buffer, area: Rect, app: &App, s: &AgentSession) {
     }
     let h = inner.height as usize - 1;
     let scroll = app.agent_scroll.min(rows.len().saturating_sub(h));
-    for (i, r) in rows.iter().skip(scroll).take(h).enumerate() {
+    for (i, &(r, n)) in rows.iter().skip(scroll).take(h).enumerate() {
+        let times = if n > 1 { format!(" ×{n}") } else { String::new() };
+        let detail = fmt::fit(&r.detail, detail_w.saturating_sub(times.len()));
+        let detail = if n > 1 { detail.trim_end().to_string() } else { detail };
+        let pad = " ".repeat(detail_w.saturating_sub(fmt::width(&detail) + times.len()) + 1);
         let line = Line::from(vec![
             sp(format!("{}  ", r.time), dim),
             sp(format!("{:<5}  ", r.kind.label()), kind_style(t, r.kind)),
-            sp(format!("{} ", fmt::fit(&r.detail, detail_w)), Style::new()),
+            sp(detail, Style::new()),
+            sp(times, t.fg(t.yellow)),
+            sp(pad, Style::new()),
             sp(fmt::fit(&r.result, result_w), mark_style(t, r.mark)),
         ]);
         put_row(buf, inner, (i + 1) as u16, &line);
@@ -443,6 +459,33 @@ mod tests {
 
     use super::*;
     use crate::ui::testing::{demo_app, key, screen};
+
+    #[test]
+    fn repeats_are_one_row_with_a_count() {
+        use crate::state::{Mark, TimelineKind};
+        let app = demo_app();
+        let row = |time: &str, kind, detail: &str, mark| TimelineRow {
+            time: time.into(),
+            kind,
+            detail: detail.into(),
+            result: String::new(),
+            mark,
+        };
+        let s = AgentSession {
+            timeline: vec![
+                row("12:00:06", TimelineKind::Read, ".git/HEAD", Mark::Normal),
+                row("12:00:05", TimelineKind::Exec, "git status", Mark::Normal),
+                row("12:00:04", TimelineKind::Read, ".git/HEAD", Mark::Normal),
+                row("12:00:02", TimelineKind::Read, ".git/HEAD", Mark::Normal),
+                // A flagged read is never folded into plain ones.
+                row("12:00:01", TimelineKind::Read, ".git/HEAD", Mark::Bad),
+            ],
+            ..Default::default()
+        };
+        let rows: Vec<(&str, &str, usize)> =
+            timeline(&app, &s).iter().map(|(r, n)| (r.time.as_str(), r.detail.as_str(), *n)).collect();
+        assert_eq!(rows, [("12:00:06", ".git/HEAD", 3), ("12:00:05", "git status", 1), ("12:00:01", ".git/HEAD", 1)]);
+    }
 
     #[test]
     fn sessions_timeline_and_alerts() {

@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
 
-use super::widgets::{PanelKind, panel, put_row, sp};
+use super::widgets::{PanelKind, clear, panel, put_row, sp};
 use crate::app::{App, Confirm};
 use crate::fmt;
 
@@ -149,14 +149,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, c: &Confirm) {
     let w = w.min(area.width.saturating_sub(2)).max(20.min(area.width));
     let h = (lines.len() as u16 + 2).min(area.height);
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
-    buf.set_style(r, t.base());
-    for y in r.y..r.y + r.height {
-        for x in r.x..r.x + r.width {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.set_symbol(" ");
-            }
-        }
-    }
+    clear(buf, r, t);
     let inner = panel(buf, r, t, vec![sp(name, t.bold(t.yellow))], PanelKind::Focused);
     for (i, l) in lines.iter().enumerate() {
         put_row(buf, inner, i as u16, l);

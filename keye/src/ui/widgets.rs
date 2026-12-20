@@ -269,6 +269,19 @@ pub fn grid(area: Rect, spans: &[u16], gap: u16) -> Vec<Rect> {
     out
 }
 
+/// Blanks `area` for a box drawn over the screen: nothing of what was
+/// under it stays, its bold or underline included.
+pub fn clear(buf: &mut Buffer, area: Rect, t: &Theme) {
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.reset();
+                c.set_style(t.base());
+            }
+        }
+    }
+}
+
 /// Fills a row with a background colour.
 pub fn fill_row(buf: &mut Buffer, area: Rect, row: u16, bg: Color) {
     if row < area.height {

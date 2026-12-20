@@ -86,10 +86,32 @@ fn plan(app: &App, w: u16, h: u16) -> (u16, u16, u16) {
         let t = if graph == 0 { 0 } else { top(graph, strip) };
         let m = if mirror == 0 { 0 } else { mirror + 2 };
         if t + m + PROC_MIN <= h || graph == 0 {
+            if (graph, mirror) == (GRAPH_ROWS, MIRROR_ROWS) {
+                return grow(h, t, m, top);
+            }
             return (t, m, graph);
         }
     }
     (0, 0, 0)
+}
+
+/// Rows the process table has before the graphs grow: 27 processes, so
+/// the mockup's 200×55 keeps its layout.
+const PROC_ENOUGH: u16 = 30;
+/// How far the graphs grow: the CPU graph's rows and the mirrored
+/// graphs' (half up, half down).
+const GRAPH_MAX: u16 = GRAPH_ROWS + 10;
+const MIRROR_MAX: u16 = MIRROR_ROWS + 10;
+
+/// A tall screen at full size: past [`PROC_ENOUGH`] rows of processes, two
+/// thirds of the rest go to the graphs, a third to the processes. Before,
+/// every row went to the table and the graphs stayed small.
+fn grow(h: u16, t: u16, m: u16, top: impl Fn(u16, bool) -> u16) -> (u16, u16, u16) {
+    let extra = h.saturating_sub(t + m + PROC_ENOUGH) * 2 / 3;
+    // Half each, the mirrored graphs in pairs of rows.
+    let mirror = (MIRROR_ROWS + extra / 2 / 2 * 2).min(MIRROR_MAX);
+    let graph = (GRAPH_ROWS + (extra - (mirror - MIRROR_ROWS))).min(GRAPH_MAX);
+    (top(graph, true).max(t), mirror + 2, graph)
 }
 
 /// The top row's columns: CPU, Memory, and the GPU when it fits.
@@ -148,7 +170,16 @@ fn body_panels(buf: &mut Buffer, body: Rect, app: &App, win: &Window) -> (usize,
     if app.snap.short.available && bottom.width >= 150 {
         let w = panels::SHORT_W;
         let table = Rect { width: bottom.width - w - 1, ..bottom };
-        panels::short_lived(buf, Rect { x: bottom.x + bottom.width - w, width: w, ..bottom }, app);
+        let side = Rect { x: bottom.x + bottom.width - w, width: w, ..bottom };
+        // Tall: the short-lived list rarely fills more than a screenful of
+        // ten seconds, and the open alerts go under it.
+        if side.height >= 30 {
+            let short_h = (side.height / 2).clamp(12, 22);
+            panels::short_lived(buf, Rect { height: short_h, ..side }, app);
+            panels::alerts(buf, Rect { y: side.y + short_h, height: side.height - short_h, ..side }, app);
+        } else {
+            panels::short_lived(buf, side, app);
+        }
         return (procs(buf, table, app), mid_h > 0);
     }
     (procs(buf, bottom, app), mid_h > 0)
@@ -305,6 +336,14 @@ fn procs(buf: &mut Buffer, area: Rect, app: &App) -> usize {
         && used + (ctr_w - *w) + 30 <= inner.width as usize
     {
         *w = ctr_w;
+    }
+    // User names up to 12 wide (uosserver), when the command keeps 28.
+    let user_w = app.view.iter().map(|&i| fmt::width(&list[i].user)).max().unwrap_or(0).clamp(8, 12);
+    let used: usize = 2 + cols.iter().map(|(_, w)| w + 1).sum::<usize>();
+    if let Some((_, w)) = cols.iter_mut().find(|(c, _)| *c == Col::User)
+        && used + (user_w - *w) + 28 <= inner.width as usize
+    {
+        *w = user_w;
     }
 
     // Header.
@@ -663,6 +702,33 @@ mod tests {
         let narrow = columns(60, 5, |_| true);
         assert!(!narrow.iter().any(|(c, _)| *c == Col::Ctr || *c == Col::Gpu));
         assert!(narrow.iter().any(|(c, _)| *c == Col::Cpu));
+    }
+
+    #[test]
+    fn long_user_names_are_whole_when_there_is_room() {
+        let mut app = demo_app();
+        for p in app.snap.procs.list.iter_mut().filter(|p| p.user == "postgres") {
+            p.user = "uosserver".into();
+        }
+        let out = screen(&mut app, 172, 41);
+        assert!(out.contains(" uosserver "), "{out}");
+        // Narrow: the command keeps its room, the name is cut.
+        assert!(!screen(&mut app, 90, 41).contains(" uosserver "));
+    }
+
+    #[test]
+    fn tall_screens_grow_the_graphs_too() {
+        let app = demo_app();
+        let (top0, mid0, graph0) = plan(&app, 200, 53);
+        let (top, mid, graph) = plan(&app, 200, 81);
+        assert!(graph > graph0 && mid > mid0 && top > top0, "{top} {mid} {graph}");
+        assert_eq!((mid - 2) % 2, 0, "the mirrored graphs in pairs of rows");
+        let procs = 81 - top - mid;
+        assert!((PROC_ENOUGH..=81 / 2 + 2).contains(&procs), "{procs}");
+        // Very tall: the graphs stop growing, the processes take the rest.
+        let (top, mid, graph) = plan(&app, 200, 200);
+        assert_eq!((graph, mid), (GRAPH_MAX, MIRROR_MAX + 2));
+        assert!(200 - top - mid > 100);
     }
 
     #[test]
