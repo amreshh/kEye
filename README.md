@@ -26,6 +26,10 @@
   One binary · eBPF, with a /proc fallback · well under 1% of one CPU · about 10 MB of memory
 </p>
 
+<p align="center">
+  <img src="assets/screenshots/main.png" alt="kEye's main screen: CPU, memory, network and disk panels over the process table and the short-lived processes">
+</p>
+
 ## Contents
 
 - [Features](#features)
@@ -162,6 +166,10 @@ panels that sit side by side stack, and the focused one gets the room.
   alerts: secrets or `.env` files read, writes outside the project,
   `curl | sh`, sudo, `rm -rf` and uploads to hosts not allowed. LLM
   payloads are encrypted, so kEye shows counts and bytes only.
+  Connections opened before kEye started carry no server name it saw, so
+  every 10 minutes it looks up the model APIs' host names
+  (`api.anthropic.com`, `api.openai.com` and others) through the system
+  resolver, to name them. That is the only network traffic kEye causes.
 - **Doctor** (`D`): what kEye can see on this system, and why not: eBPF
   programs, BTF, capabilities, rule files, lists, and what each missing
   piece leaves out. `f` lists every Falco rule read: those that run, with
@@ -169,6 +177,34 @@ panels that sit side by side stack, and the focused one gets the room.
 
 kEye is observe-only: it never blocks, kills or changes anything on its
 own. Kill, stop and renice happen on a key press, after a confirmation.
+
+| Process detail | Security |
+|---|---|
+| ![Process detail for firefox: CPU, memory, disk and GPU over time, its connections with their encryption, and its children](assets/screenshots/detail.png) | ![The security screen: listening ports, logins, file integrity, privilege changes, the DNS log and kernel events](assets/screenshots/security.png) |
+
+### Themes
+
+`T` opens the theme picker: ↑↓ previews each theme on the screen behind
+it, Enter keeps it and saves it as `ui.theme` in `keye.toml`, and Esc goes
+back. Besides kEye's own `default`, `light` and `contrast` there are
+`catppuccin-mocha`, `catppuccin-latte`, `dracula`, `nord`, `gruvbox-dark`,
+`gruvbox-light`, `tokyo-night`, `one-dark`, `solarized-dark`,
+`solarized-light`, `kanagawa` and `everforest`. Each keeps kEye's meaning
+of colour (green CPU, purple memory, blue in, orange out, red alarm) in
+the scheme's own colours, and a colour too faint to read on the scheme's
+background is made lighter or darker until it reads at 4.5:1. With
+`background = "terminal"` (the default) kEye draws on the terminal's own
+background, so pick the scheme your terminal uses, or set `background =
+"solid"` to paint the theme's.
+
+![The theme picker over the main screen, previewing gruvbox-dark](assets/screenshots/themes.png)
+
+| `nord` | `gruvbox-light` |
+|---|---|
+| ![kEye in the nord theme](assets/screenshots/nord.png) | ![kEye in the gruvbox-light theme](assets/screenshots/gruvbox-light.png) |
+
+The screenshots are the `--demo` data, taken with
+[`assets/screenshots/capture.sh`](assets/screenshots/capture.sh).
 
 ## Try it
 
@@ -182,16 +218,12 @@ tools or particular hardware needed.
 ## Run it
 
 **From a release**: each release has, for x86_64 Linux with the eBPF
-programs built in, a tarball and a Debian package, each with its SHA-256:
+programs built in, a tarball with its SHA-256:
 
 ```sh
 sha256sum -c keye-<version>-x86_64-linux-gnu.tar.gz.sha256
 tar -xzf keye-<version>-x86_64-linux-gnu.tar.gz
 sudo ./keye-<version>-x86_64-linux-gnu/keye
-
-# or, on Debian and Ubuntu: /usr/bin/keye
-sha256sum -c keye_<version>_amd64.deb.sha256
-sudo apt install ./keye_<version>_amd64.deb
 ```
 
 **On Arch Linux**, [`packaging/aur`](packaging/aur) has PKGBUILDs: `keye`
@@ -256,7 +288,7 @@ who ran sudo.
 
 | Setting | Default |
 |---|---|
-| `ui.theme` | `"default"`: dark. `"light"` for light terminals, `"contrast"` for white on black with brighter colours |
+| `ui.theme` | `"default"`: dark. `"light"` for light terminals, `"contrast"` for white on black with brighter colours, or a well-known scheme (see [Themes](#themes)); `T` picks one and saves it here |
 | `ui.background` | `"terminal"`: the terminal's own background, so a translucent terminal stays translucent. `"solid"` paints the theme's background |
 | `ui.cpu_view` | `"strip"`: a cell per core and the hottest core above the total. `"spread"`: median, p75 and busiest CPU over time. `"heatmap"`: every core over time. `c` cycles them |
 | `ui.mirror` | `"braille"`: how the network and disk graphs draw below their centre line. `"blocks"` needs a font with Unicode 13's upper eighth blocks; `"reverse"` needs `background = "solid"` |
@@ -307,6 +339,7 @@ is old.
 | `p` | pause updates |
 | `←` `→` | paused: move a cursor back and forth in time through every chart |
 | `R` | reload `keye.toml` |
+| `T` | theme picker: `↑↓` preview, `Enter` use it and save it in `keye.toml`, `Esc` cancel |
 | `F1`, `?` | help for the screen, with the mode, eBPF and config status |
 | `q` | quit |
 

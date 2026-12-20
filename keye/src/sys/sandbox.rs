@@ -22,7 +22,9 @@ pub const PID: usize = 0;
 pub const NET: usize = 1;
 pub const MNT: usize = 2;
 pub const USER: usize = 3;
-const HISTORY: usize = 60;
+/// Samples a group keeps for its graphs: five minutes at the default
+/// interval, so they can span a wide panel.
+pub const GROUP_HISTORY: usize = 300;
 /// Seconds between reads of a host process's namespaces.
 const HOST_EVERY: u64 = 30;
 /// How many of the host's processes its group lists.
@@ -215,6 +217,18 @@ fn flatpak_info(pid: u32) -> Option<String> {
 }
 
 /// What bwrap or firejail was asked to run: `--hostname`, else the program.
+/// A process's name in full: the kernel keeps 15 bytes of it
+/// (`power-profiles-`), so a name that long is taken from the command
+/// line's program when that starts with it (`power-profiles-daemon`).
+pub fn full_comm(comm: &str, cmd: &str) -> String {
+    if comm.len() < 15 {
+        return comm.to_string();
+    }
+    let prog = cmd.split_whitespace().next().unwrap_or("");
+    let base = prog.rsplit('/').next().unwrap_or(prog).trim_end_matches(':');
+    if base.len() > comm.len() && base.starts_with(comm) { base.to_string() } else { comm.to_string() }
+}
+
 fn sandbox_name(cmd: &str) -> String {
     let args: Vec<&str> = cmd.split_whitespace().collect();
     if let Some(i) = args.iter().position(|a| *a == "--hostname")
@@ -408,7 +422,7 @@ impl Sandboxes {
                     }
                 }
                 let key = format!("sandbox:{}", creator.pid);
-                creators.entry(key.clone()).or_insert_with(|| creator.comm.clone());
+                creators.entry(key.clone()).or_insert_with(|| full_comm(&creator.comm, &creator.cmd));
                 keys.push((GroupKind::Sandbox, key));
                 continue;
             }
@@ -455,7 +469,7 @@ impl Sandboxes {
                     .clone()
                     .unwrap_or_else(|| id.chars().take(12).collect()),
                 GroupKind::Bwrap | GroupKind::Firejail => sandbox_name(&root.cmd),
-                GroupKind::Sandbox => creators.get(&key).cloned().unwrap_or_else(|| root.comm.clone()),
+                GroupKind::Sandbox => creators.get(&key).cloned().unwrap_or_else(|| full_comm(&root.comm, &root.cmd)),
                 GroupKind::Host => "(not sandboxed)".into(),
                 _ => id.clone(),
             };
@@ -519,7 +533,7 @@ impl Sandboxes {
             let (read_bps, write_bps) = (sum(|p| p.read_bps), sum(|p| p.write_bps));
             let h = self.hist.entry(key.clone()).or_default();
             h.push_back((cpu, rss, read_bps.unwrap_or(0.0) + write_bps.unwrap_or(0.0)));
-            while h.len() > HISTORY {
+            while h.len() > GROUP_HISTORY {
                 h.pop_front();
             }
             let mut list: Vec<usize> = idx.clone();
@@ -532,7 +546,7 @@ impl Sandboxes {
                 key: key.clone(),
                 kind,
                 name,
-                main: main.comm.clone(),
+                main: full_comm(&main.comm, &main.cmd),
                 label,
                 root: root.pid,
                 main_pid: main.pid,
@@ -582,6 +596,15 @@ impl Sandboxes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_names_are_made_whole_from_the_command() {
+        assert_eq!(full_comm("power-profiles-", "/usr/lib/power-profiles-daemon"), "power-profiles-daemon");
+        assert_eq!(full_comm("uosserver-servi", "uosserver-service --x"), "uosserver-service");
+        // Shorter names, and a command that is another program, stay.
+        assert_eq!(full_comm("nginx", "nginx: worker process"), "nginx");
+        assert_eq!(full_comm("Bun Pool 15abcd", "claude --resume"), "Bun Pool 15abcd");
+    }
 
     #[test]
     fn cgroups_name_their_containers() {

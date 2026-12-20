@@ -35,8 +35,16 @@ impl Allowlist {
             return true;
         }
         let base = exe.and_then(|e| e.rsplit('/').next());
-        self.pairs.iter().any(|(r, p)| r == rule && (p == process || Some(p.as_str()) == base))
+        self.pairs.iter().any(|(r, p)| r == rule && (p == process || Some(p.as_str()) == base || cut_name(p, process)))
     }
+}
+
+/// Whether `entry` is `process` as the kernel cut it: sandboxes were named
+/// by its 15-byte process name before kEye made them whole, so an entry
+/// saved for `sb:uosserver-servi` still allows `sb:uosserver-service`.
+fn cut_name(entry: &str, process: &str) -> bool {
+    let name = entry.split_once(':').map_or(entry, |(_, n)| n);
+    name.len() == 15 && process.len() > entry.len() && process.starts_with(entry)
 }
 
 /// `*` matches any run of characters, `?` one.
@@ -83,7 +91,7 @@ impl Entry {
 }
 
 /// TOML basic string.
-fn quote(s: &str) -> String {
+pub fn quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -235,34 +243,7 @@ fn value_end(lines: &[&str], k: usize) -> usize {
 /// Adds `entry` to the config file at `path`, creating it if needed.
 /// Under sudo a new file goes to the invoking user.
 pub fn write(path: &Path, entry: &Entry) -> Result<(), String> {
-    let existed = path.exists();
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            "# kEye config. Every key is optional; see keye.example.toml.\n".to_string()
-        }
-        Err(e) => return Err(format!("reading {}: {e}", path.display())),
-    };
-    let new = add_to(&text, entry)?;
-    if new == text {
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    }
-    let tmp = path.with_extension("toml.keye-new");
-    std::fs::write(&tmp, &new).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    if existed && let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        use std::os::unix::fs::MetadataExt;
-        let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-    } else if let Some((uid, gid)) = crate::users::invoking_ids() {
-        let _ = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
-        if let Some(dir) = path.parent() {
-            let _ = std::os::unix::fs::chown(dir, Some(uid), Some(gid));
-        }
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("saving {}: {e}", path.display()))
+    config::edit(path, |text| add_to(text, entry))
 }
 
 #[cfg(test)]
@@ -284,7 +265,10 @@ mod tests {
         let cfg = Cfg {
             exe: vec!["/usr/sbin/bpftool".into()],
             rules: vec!["new-listener".into()],
-            rule_process: vec![RuleProcess { rule: "ptrace-attach".into(), process: "gdb".into() }],
+            rule_process: vec![
+                RuleProcess { rule: "ptrace-attach".into(), process: "gdb".into() },
+                RuleProcess { rule: "docker-socket".into(), process: "sb:uosserver-servi".into() },
+            ],
         };
         let a = Allowlist::new(&cfg);
         assert!(a.allows("bpf-program", Some("/usr/sbin/bpftool"), "bpftool"));
@@ -292,6 +276,10 @@ mod tests {
         assert!(a.allows("ptrace-attach", Some("/usr/bin/gdb"), "gdb"));
         assert!(!a.allows("ptrace-attach", Some("/usr/bin/strace"), "strace"));
         assert!(!a.allows("fake-kthread", Some("/tmp/x"), "x"));
+        // Saved under the kernel's cut name, before names were whole.
+        assert!(a.allows("docker-socket", None, "sb:uosserver-service"));
+        assert!(a.allows("docker-socket", None, "sb:uosserver-servi"));
+        assert!(!a.allows("docker-socket", None, "sb:uosserver"));
     }
 
     #[test]

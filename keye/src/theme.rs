@@ -3,6 +3,11 @@
 //! Colour has one meaning everywhere: blue is in or read, orange out or
 //! write, green CPU, purple memory, amber attention, red alarm. Nothing is
 //! coloured for decoration, and zeros are dim.
+//!
+//! Besides kEye's own three palettes there are well-known schemes. They keep
+//! their colours for those meanings (Dracula has no blue, so its cyan is in
+//! and read), and a colour too faint for text on the scheme's background is
+//! lightened (or darkened, on a light one) until it reads at 4.5:1.
 
 use std::env;
 
@@ -191,6 +196,315 @@ pub const CONTRAST_PALETTE: Palette = Palette {
     heat: HEAT,
 };
 
+/// WCAG relative luminance.
+fn luminance(c: Rgb) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2)
+}
+
+/// WCAG contrast ratio, 1 to 21.
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `a` blended `t` of the way to `b`.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+/// `c`, moved towards `to` just far enough to read at `ratio` on every one
+/// of `bgs`.
+fn legible(c: Rgb, bgs: [Rgb; 2], to: Rgb, ratio: f32) -> Rgb {
+    (0..=40).map(|i| mix(c, to, i as f32 / 40.0)).find(|m| bgs.iter().all(|b| contrast(*m, *b) >= ratio)).unwrap_or(to)
+}
+
+/// A well-known scheme's own colours; [`Scheme::palette`] works out the
+/// rest.
+struct Scheme {
+    bg: Rgb,
+    panel_bg: Rgb,
+    fg: Rgb,
+    bright: Rgb,
+    dim: Rgb,
+    border: Rgb,
+    accent: Rgb,
+    green: Rgb,
+    yellow: Rgb,
+    orange: Rgb,
+    blue: Rgb,
+    magenta: Rgb,
+    red: Rgb,
+    sel_bg: Rgb,
+}
+
+impl Scheme {
+    fn palette(&self) -> Palette {
+        let dark = luminance(self.bg) < 0.2;
+        let away = if dark { Rgb(0xff, 0xff, 0xff) } else { Rgb(0, 0, 0) };
+        let text = |c: Rgb| legible(c, [self.bg, self.panel_bg], away, 4.5);
+        let (orange, blue, magenta) = (text(self.orange), text(self.blue), text(self.magenta));
+        // Alert and ok differ in lightness too, not only in hue. Made to
+        // read, they can end up alike, so ok goes a step lighter on a dark
+        // background and alert a step darker on a light one.
+        let (green, red) = match dark {
+            true => (legible(text(self.green), [text(self.red); 2], away, 1.25), text(self.red)),
+            false => (text(self.green), legible(text(self.red), [text(self.green); 2], away, 1.25)),
+        };
+        let accent = text(self.accent);
+        // The mirrored graphs fade into the panel towards their centre line.
+        let shades = |c: Rgb| [mix(c, self.panel_bg, 0.4), mix(c, self.panel_bg, 0.2), c];
+        // Like HEAT: from the panel to the CPU green, with a gamma of 1.4.
+        let heat = std::array::from_fn(|i| mix(self.panel_bg, green, ((i + 1) as f32 / 8.0).powf(1.4)));
+        Palette {
+            bg: self.bg,
+            panel_bg: self.panel_bg,
+            fg: text(self.fg),
+            bright: text(self.bright),
+            dim: text(self.dim),
+            track: mix(self.border, self.panel_bg, 0.5),
+            accent,
+            green,
+            green_dim: mix(green, self.bg, 0.45),
+            yellow: text(self.yellow),
+            orange,
+            blue,
+            orange_shades: shades(orange),
+            blue_shades: shades(blue),
+            magenta,
+            magenta_dim: mix(magenta, self.bg, 0.45),
+            red,
+            border: self.border,
+            border_focus: accent,
+            alert_border: mix(red, self.bg, 0.35),
+            sel_bg: self.sel_bg,
+            sel_fg: self.bright,
+            alert_sel_bg: mix(red, self.bg, 0.8),
+            footer_bg: self.panel_bg,
+            // Red reads on the background, so the background reads on red.
+            badge_bg: red,
+            badge_fg: self.bg,
+            banner_bg: mix(self.yellow, self.bg, 0.8),
+            heat,
+        }
+    }
+}
+
+const fn hex(v: u32) -> Rgb {
+    Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// Whether the palette is for a light background.
+pub fn is_light(p: &Palette) -> bool {
+    luminance(p.bg) >= 0.2
+}
+
+/// The palette a theme name stands for.
+pub fn palette(name: ThemeName) -> Palette {
+    let s = match name {
+        ThemeName::Default => return DEFAULT_PALETTE,
+        ThemeName::Light => return LIGHT_PALETTE,
+        ThemeName::Contrast => return CONTRAST_PALETTE,
+        ThemeName::CatppuccinMocha => Scheme {
+            bg: hex(0x1e1e2e),
+            panel_bg: hex(0x181825),
+            fg: hex(0xbac2de),
+            bright: hex(0xcdd6f4),
+            dim: hex(0x9399b2),
+            border: hex(0x45475a),
+            accent: hex(0x74c7ec),
+            green: hex(0xa6e3a1),
+            yellow: hex(0xf9e2af),
+            orange: hex(0xfab387),
+            blue: hex(0x89b4fa),
+            magenta: hex(0xcba6f7),
+            red: hex(0xf38ba8),
+            sel_bg: hex(0x313244),
+        },
+        ThemeName::CatppuccinLatte => Scheme {
+            bg: hex(0xeff1f5),
+            panel_bg: hex(0xe6e9ef),
+            fg: hex(0x4c4f69),
+            bright: hex(0x303446),
+            dim: hex(0x6c6f85),
+            border: hex(0xacb0be),
+            accent: hex(0x209fb5),
+            green: hex(0x40a02b),
+            yellow: hex(0xdf8e1d),
+            orange: hex(0xfe640b),
+            blue: hex(0x1e66f5),
+            magenta: hex(0x8839ef),
+            red: hex(0xd20f39),
+            sel_bg: hex(0xccd0da),
+        },
+        ThemeName::Dracula => Scheme {
+            bg: hex(0x282a36),
+            panel_bg: hex(0x21222c),
+            fg: hex(0xf8f8f2),
+            bright: hex(0xffffff),
+            dim: hex(0x6272a4),
+            border: hex(0x44475a),
+            accent: hex(0xbd93f9),
+            green: hex(0x50fa7b),
+            yellow: hex(0xf1fa8c),
+            orange: hex(0xffb86c),
+            blue: hex(0x8be9fd),
+            magenta: hex(0xff79c6),
+            red: hex(0xff5555),
+            sel_bg: hex(0x44475a),
+        },
+        ThemeName::Nord => Scheme {
+            bg: hex(0x2e3440),
+            panel_bg: hex(0x292e39),
+            fg: hex(0xd8dee9),
+            bright: hex(0xeceff4),
+            dim: hex(0x7b88a1),
+            border: hex(0x4c566a),
+            accent: hex(0x88c0d0),
+            green: hex(0xa3be8c),
+            yellow: hex(0xebcb8b),
+            orange: hex(0xd08770),
+            blue: hex(0x81a1c1),
+            magenta: hex(0xb48ead),
+            red: hex(0xbf616a),
+            sel_bg: hex(0x434c5e),
+        },
+        ThemeName::GruvboxDark => Scheme {
+            bg: hex(0x282828),
+            panel_bg: hex(0x1d2021),
+            fg: hex(0xebdbb2),
+            bright: hex(0xfbf1c7),
+            dim: hex(0xa89984),
+            border: hex(0x504945),
+            accent: hex(0x8ec07c),
+            green: hex(0xb8bb26),
+            yellow: hex(0xfabd2f),
+            orange: hex(0xfe8019),
+            blue: hex(0x83a598),
+            magenta: hex(0xd3869b),
+            red: hex(0xfb4934),
+            sel_bg: hex(0x3c3836),
+        },
+        ThemeName::GruvboxLight => Scheme {
+            bg: hex(0xfbf1c7),
+            panel_bg: hex(0xf2e5bc),
+            fg: hex(0x3c3836),
+            bright: hex(0x282828),
+            dim: hex(0x7c6f64),
+            border: hex(0xbdae93),
+            accent: hex(0x427b58),
+            green: hex(0x79740e),
+            yellow: hex(0xb57614),
+            orange: hex(0xaf3a03),
+            blue: hex(0x076678),
+            magenta: hex(0x8f3f71),
+            red: hex(0x9d0006),
+            sel_bg: hex(0xebdbb2),
+        },
+        ThemeName::TokyoNight => Scheme {
+            bg: hex(0x1a1b26),
+            panel_bg: hex(0x16161e),
+            fg: hex(0xa9b1d6),
+            bright: hex(0xc0caf5),
+            dim: hex(0x737aa2),
+            border: hex(0x3b4261),
+            accent: hex(0x7dcfff),
+            green: hex(0x9ece6a),
+            yellow: hex(0xe0af68),
+            orange: hex(0xff9e64),
+            blue: hex(0x7aa2f7),
+            magenta: hex(0xbb9af7),
+            red: hex(0xf7768e),
+            sel_bg: hex(0x283457),
+        },
+        ThemeName::OneDark => Scheme {
+            bg: hex(0x282c34),
+            panel_bg: hex(0x21252b),
+            fg: hex(0xabb2bf),
+            bright: hex(0xdcdfe4),
+            dim: hex(0x7f848e),
+            border: hex(0x4b5263),
+            accent: hex(0x56b6c2),
+            green: hex(0x98c379),
+            yellow: hex(0xe5c07b),
+            orange: hex(0xd19a66),
+            blue: hex(0x61afef),
+            magenta: hex(0xc678dd),
+            red: hex(0xe06c75),
+            sel_bg: hex(0x3e4451),
+        },
+        ThemeName::SolarizedDark => Scheme {
+            bg: hex(0x002b36),
+            panel_bg: hex(0x00212b),
+            fg: hex(0x93a1a1),
+            bright: hex(0xeee8d5),
+            dim: hex(0x839496),
+            border: hex(0x2c4f5a),
+            accent: hex(0x2aa198),
+            green: hex(0x859900),
+            yellow: hex(0xb58900),
+            orange: hex(0xcb4b16),
+            blue: hex(0x268bd2),
+            magenta: hex(0x6c71c4),
+            red: hex(0xdc322f),
+            sel_bg: hex(0x073642),
+        },
+        ThemeName::SolarizedLight => Scheme {
+            bg: hex(0xfdf6e3),
+            panel_bg: hex(0xeee8d5),
+            fg: hex(0x586e75),
+            bright: hex(0x073642),
+            dim: hex(0x657b83),
+            border: hex(0x93a1a1),
+            accent: hex(0x2aa198),
+            green: hex(0x859900),
+            yellow: hex(0xb58900),
+            orange: hex(0xcb4b16),
+            blue: hex(0x268bd2),
+            magenta: hex(0x6c71c4),
+            red: hex(0xdc322f),
+            sel_bg: hex(0xeee8d5),
+        },
+        ThemeName::Kanagawa => Scheme {
+            bg: hex(0x1f1f28),
+            panel_bg: hex(0x16161d),
+            fg: hex(0xdcd7ba),
+            bright: hex(0xf2ecbc),
+            dim: hex(0x727169),
+            border: hex(0x54546d),
+            accent: hex(0x7fb4ca),
+            green: hex(0x98bb6c),
+            yellow: hex(0xe6c384),
+            orange: hex(0xffa066),
+            blue: hex(0x7e9cd8),
+            magenta: hex(0x957fb8),
+            red: hex(0xe46876),
+            sel_bg: hex(0x2d4f67),
+        },
+        ThemeName::Everforest => Scheme {
+            bg: hex(0x2d353b),
+            panel_bg: hex(0x232a2e),
+            fg: hex(0xd3c6aa),
+            bright: hex(0xfdf6e3),
+            dim: hex(0x9da9a0),
+            border: hex(0x4f585e),
+            accent: hex(0x83c092),
+            green: hex(0xa7c080),
+            yellow: hex(0xdbbc7f),
+            orange: hex(0xe69875),
+            blue: hex(0x7fbbb3),
+            magenta: hex(0xd699b6),
+            red: hex(0xe67e80),
+            sel_bg: hex(0x475258),
+        },
+    };
+    s.palette()
+}
+
 /// How many colours the terminal can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorDepth {
@@ -293,7 +607,9 @@ impl Theme {
             Background::Solid => c(rgb),
         };
         Theme {
-            bg: painted(p.bg),
+            // The screen in the panels' colour: the one-column gaps between
+            // panels in another were stripes, worst on light themes.
+            bg: painted(p.panel_bg),
             panel_bg: painted(p.panel_bg),
             fg: c(p.fg),
             bright: c(p.bright),
@@ -329,12 +645,7 @@ impl Theme {
 
     /// The theme `[ui]` asks for.
     pub fn from_config(depth: ColorDepth, ui: &crate::config::Ui) -> Self {
-        let palette = match ui.theme {
-            ThemeName::Default => DEFAULT_PALETTE,
-            ThemeName::Light => LIGHT_PALETTE,
-            ThemeName::Contrast => CONTRAST_PALETTE,
-        };
-        Self::new(palette, depth, ui.background)
+        Self::new(palette(ui.theme), depth, ui.background)
     }
 
     /// Plain text style on the theme background.
@@ -376,26 +687,14 @@ impl Theme {
 mod tests {
     use super::*;
 
-    /// WCAG relative luminance.
-    fn luminance(c: Rgb) -> f32 {
-        let lin = |v: u8| {
-            let v = v as f32 / 255.0;
-            if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2)
+    /// Every theme's palette, by its name in keye.toml.
+    fn all() -> Vec<(&'static str, Palette)> {
+        ThemeName::ALL.iter().map(|n| (n.key(), palette(*n))).collect()
     }
-
-    fn contrast(a: Rgb, b: Rgb) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
-    const ALL: [(&str, Palette); 3] =
-        [("default", DEFAULT_PALETTE), ("light", LIGHT_PALETTE), ("contrast", CONTRAST_PALETTE)];
 
     #[test]
     fn text_is_readable_on_the_background() {
-        for (name, p) in ALL {
+        for (name, p) in all() {
             for c in [p.fg, p.dim, p.accent, p.green, p.yellow, p.orange, p.blue, p.magenta, p.red] {
                 assert!(contrast(c, p.bg) >= 4.5, "{name}: {c:?}");
                 // Text sits on the footer and the selection too.
@@ -410,7 +709,7 @@ mod tests {
 
     #[test]
     fn paired_colours_differ_in_lightness() {
-        for (name, p) in ALL {
+        for (name, p) in all() {
             // Alert and ok must not rely on hue alone. In and out need not:
             // the mirrored graphs put them on either side of a line, with
             // arrows, and tables in their own columns.
@@ -422,7 +721,7 @@ mod tests {
 
     #[test]
     fn graph_shades_fade_towards_the_centre() {
-        for (name, p) in ALL {
+        for (name, p) in all() {
             for shades in [p.blue_shades, p.orange_shades] {
                 for pair in shades.windows(2) {
                     assert!(contrast(pair[1], p.panel_bg) > contrast(pair[0], p.panel_bg), "{name}: {pair:?}");
@@ -477,7 +776,7 @@ mod tests {
 
     #[test]
     fn frames_are_faint_but_visible() {
-        for (name, p) in ALL {
+        for (name, p) in all() {
             // Frames stay quieter than dim text, and the focused one stands
             // out: 3:1, the usual floor for a control's outline. The default
             // theme's resting frames are faint on purpose (the handoff's

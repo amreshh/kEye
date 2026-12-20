@@ -370,6 +370,38 @@ pub fn middle(s: &str, w: usize) -> String {
     format!("{head}…{}", tail.into_iter().collect::<String>())
 }
 
+/// `s` broken at spaces into lines of at most `w` columns, like [`wrap`],
+/// but a word longer than a line goes on over the next ones: a command
+/// line's paths stay whole.
+pub fn wrap_words(s: &str, w: usize) -> Vec<String> {
+    let w = w.max(1);
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let need = if cur.is_empty() { width(word) } else { width(&cur) + 1 + width(word) };
+        if need <= w {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        for c in word.chars() {
+            if width(&cur) + c.width().unwrap_or(0) > w {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// `s` broken at spaces into lines of at most `w` columns; a word longer
 /// than a line is cut.
 pub fn wrap(s: &str, w: usize) -> Vec<String> {
@@ -644,6 +676,12 @@ mod tests {
         );
         assert_eq!(wrap("", 10), Vec::<String>::new());
         assert_eq!(wrap("abcdefghij", 4), vec!["abc…"]);
+        // A command line: at spaces, and a long path goes on, whole.
+        assert_eq!(
+            wrap_words("/usr/lib/systemd/systemd --switched-root --system --deserialize=60", 24),
+            vec!["/usr/lib/systemd/systemd", "--switched-root --system", "--deserialize=60"]
+        );
+        assert_eq!(wrap_words("run /a/very/long/path/x", 8), vec!["run", "/a/very/", "long/pat", "h/x"]);
     }
     #[test]
     fn base64_like_the_rfc() {

@@ -28,7 +28,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(area);
     let crumbs = vec![sp(" › ", t.fg(t.dim)), sp("Doctor", t.bold(t.fg))];
     super::header_sub(buf, header, app, crumbs, vec![sp("what kEye can see here", t.fg(t.dim))]);
-    let cols = if body.width >= 120 { grid(body, &[7, 5], 1) } else { vec![body] };
+    // Even: the sources' lines (paths, rule counts) are the long ones.
+    let cols = if body.width >= 120 { grid(body, &[1, 1], 1) } else { vec![body] };
     ebpf(buf, cols[0], app);
     if let Some(&right) = cols.get(1) {
         sources(buf, right, app);

@@ -7,7 +7,8 @@ use ratatui::text::{Line, Span};
 
 use super::mirror::{Mirror, scale_top};
 use super::widgets::{
-    BLOCKS, PanelKind, Window, border_axis, cell, cursor_stripe, panel, put, put_row, sp, stacked_area_chart, title,
+    BLOCKS, PanelKind, Window, border_axis, cell, cursor_stripe, panel, panel_note, put, put_row, sp,
+    stacked_area_chart, title,
 };
 use crate::app::{App, Focus};
 use crate::features;
@@ -96,7 +97,10 @@ pub fn memory(buf: &mut Buffer, area: Rect, app: &App, win: &Window, gpu_line: b
     // legend, the top processes, the GPU line; blank rows between when
     // there is room.
     let fixed = 4 + 1 + gpu_line as u16;
-    let graph = inner.height.saturating_sub(fixed + 1).min(5);
+    // The graph grows with a tall panel, after three blank rows between
+    // the parts.
+    let room = inner.height.saturating_sub(fixed + 1);
+    let graph = if room > 5 { room.saturating_sub(3).clamp(5, 20) } else { room };
     let chart = graph >= 2 && inner.width > MEM_GUTTER + 8;
     let mut blanks = inner.height.saturating_sub(fixed + if chart { 1 + graph } else { 0 });
     let mut y = 0u16;
@@ -943,6 +947,48 @@ pub fn short_lived(buf: &mut Buffer, area: Rect, app: &App) {
             sp(if n > 1 { format!(" ×{n}") } else { String::new() }, t.fg(t.yellow)),
         ]);
         put_row(buf, inner, 2 + i as u16, &l);
+    }
+}
+
+/// The open alerts, newest first, two rows each: under the short-lived
+/// processes when the screen is tall enough for both. `!` lists them all.
+pub fn alerts(buf: &mut Buffer, area: Rect, app: &App) {
+    let t = &app.theme;
+    let al = &app.snap.alerts;
+    let open: Vec<_> = al.list.iter().filter(|a| !a.allowlisted).collect();
+    let detail = if open.is_empty() { "none open".to_string() } else { format!("{} open · ! lists them", open.len()) };
+    let (name, kind) = if open.is_empty() { ("Alerts", PanelKind::Normal) } else { ("⚠ Alerts", PanelKind::Alert) };
+    let mut ttl = vec![sp(name, t.bold(if open.is_empty() { t.accent } else { t.red }))];
+    ttl.push(sp(format!(" {detail}"), t.fg(t.dim)));
+    let inner = panel(buf, area, t, ttl, kind);
+    if inner.height == 0 {
+        return;
+    }
+    let dim = t.fg(t.dim);
+    let w = inner.width as usize;
+    if open.is_empty() {
+        put_row(buf, inner, 0, &line(vec![sp("nothing to look at", dim)]));
+        return;
+    }
+    let fit = inner.height as usize / 2;
+    for (i, a) in open.iter().take(fit).enumerate() {
+        let sev = match a.severity {
+            crate::state::Severity::High => t.fg(t.red),
+            _ => t.fg(t.yellow),
+        };
+        let head = line(vec![
+            sp(a.time.clone(), dim),
+            sp(format!(" {:<4}", a.severity.label()), sev),
+            sp(format!(" {} ", a.pid), Style::new()),
+            sp(fmt::fit(&a.name, 16).trim_end().to_string(), Style::new()),
+            sp(format!("  {}", a.rule), dim),
+        ]);
+        put_row(buf, inner, 2 * i as u16, &head);
+        let reason = fmt::fit(&fmt::sanitize(&a.reason), w.saturating_sub(2)).trim_end().to_string();
+        put_row(buf, inner, 2 * i as u16 + 1, &line(vec![sp(format!("  {reason}"), Style::new())]));
+    }
+    if open.len() > fit {
+        panel_note(buf, area, t, &format!("{} more · !", open.len() - fit));
     }
 }
 

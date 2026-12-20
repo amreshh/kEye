@@ -13,6 +13,7 @@ mod main_screen;
 mod mirror;
 mod panels;
 pub mod security;
+mod themes;
 pub mod widgets;
 
 pub use main_screen::idle;
@@ -62,6 +63,7 @@ pub fn main_keys(app: &App) -> Vec<(&'static str, &'static str)> {
         ("C", "sandboxes"),
         ("A", "agents"),
         ("D", "doctor"),
+        ("T", "theme"),
     ]);
     if app.paused {
         keys.extend([("←→", "move in time"), ("p", "resume")]);
@@ -99,6 +101,7 @@ pub const FLAGGED_KEYS: &[(&str, &str)] = &[
 pub const SECURITY_KEYS: &[(&str, &str)] = &[
     ("Esc", "back"),
     ("Tab", "focus panel"),
+    ("↑↓", "move in it"),
     ("/", "filter"),
     ("c", "filter by container"),
     ("a", "allowlist"),
@@ -165,6 +168,7 @@ const MAIN_HELP: &[(&str, &str)] = &[
     ("p", "pause updates"),
     ("← →", "paused: move back and forth in time (Shift: 10 steps)"),
     ("R", "reload keye.toml and definition files"),
+    ("T", "colour theme: ↑↓ preview, Enter uses it and saves it in keye.toml"),
     ("F1, ?", "this help"),
     ("q, Ctrl-C", "quit"),
 ];
@@ -196,6 +200,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // A dialog sits over whichever screen opened it.
     if let Some(c) = &app.confirm {
         confirm::draw(buf, area, app, c);
+    }
+    if let Some(pick) = app.theme_pick {
+        themes::draw(buf, area, app, pick);
     }
     if app.help {
         help(buf, area, app);
@@ -476,14 +483,7 @@ fn help(buf: &mut Buffer, area: Rect, app: &App) {
         .collect();
     let h = (keys.len() as u16 + 5 + rows.len() as u16).min(area.height.saturating_sub(2));
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
-    buf.set_style(r, t.base());
-    for y in r.y..r.y + r.height {
-        for x in r.x..r.x + r.width {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.set_symbol(" ");
-            }
-        }
-    }
+    widgets::clear(buf, r, t);
     let title = vec![sp("Help", t.bold(t.accent)), sp(format!(" {name} · any key closes"), t.fg(t.dim))];
     let inner = panel(buf, r, t, title, PanelKind::Focused);
     for (i, (k, d)) in keys.iter().enumerate() {
@@ -539,8 +539,26 @@ pub mod testing {
 mod tests {
     use ratatui::crossterm::event::KeyCode;
 
-    use super::testing::{demo_app, key, screen};
+    use super::testing::{buffer, demo_app, key, screen};
     use crate::config::Status;
+
+    #[test]
+    fn theme_picker_hides_what_is_under_it() {
+        let mut app = demo_app();
+        app.on_key(key(KeyCode::Char('T')));
+        let (w, h) = (100, 32);
+        let text = screen(&mut app, w, h);
+        assert!(text.contains("catppuccin-mocha") && text.contains("Enter use and save"), "{text}");
+        // At this size the picker covers the bold Processes title: none of
+        // it may show through an unselected name.
+        let buf = buffer(&mut app, w, h);
+        let (y, line) = text.lines().enumerate().find(|(_, l)| l.contains("gruvbox-light")).unwrap();
+        let start = line.find("gruvbox-light").map(|b| line[..b].chars().count()).unwrap() as u16;
+        for dx in 0..13 {
+            let c = &buf[(start + dx, y as u16)];
+            assert!(!c.modifier.contains(ratatui::style::Modifier::BOLD), "{dx}: {c:?}");
+        }
+    }
 
     #[test]
     fn help_wraps_a_config_error() {

@@ -1145,9 +1145,18 @@ impl Engine {
         active: bool,
     ) {
         let FileOpen { op, kind, level, inos, names, flags } = file;
+        // The event names the thread that opened the file ("Bun Pool 15");
+        // alerts and timelines name the process.
+        let process = self.name_of(pid, snap, idx);
+        let comm = process.as_deref().unwrap_or(comm);
         let r = files::resolve(&self.places, &self.inodes, &self.anchors, inos, names, level);
         if self.agent_member(pid) {
-            self.agent_file(epoch, pid, comm, op, kind, inos, names, &r.path, active);
+            // The kernel matches inode numbers alone, and they repeat across
+            // file systems: every btrfs subvolume numbers from 256, so a
+            // home folder can share its number with /root/.ssh. Only a place
+            // whose names agree counts; `.env` the kernel checks by name.
+            let checked = r.place.map_or(0, |i| self.places[i].kind) | (kind & keye_common::watch::DOTENV);
+            self.agent_file(epoch, pid, comm, op, checked, inos, names, &r.path, active);
         }
         let Some(place_i) = r.place else { return };
         let kind = match op {

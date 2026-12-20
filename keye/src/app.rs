@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::actions::Target;
-use crate::config::{self, Status};
+use crate::config::{self, Status, ThemeName};
 use crate::state::{GroupKind, Proc, Snapshot};
 use crate::theme::{ColorDepth, Theme};
 use crate::ui::widgets::Window;
@@ -213,10 +213,21 @@ pub struct Options {
     pub config_path: Option<PathBuf>,
 }
 
+/// The theme picker (`T`): the highlighted row, previewed, and the theme
+/// to go back to on Esc.
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePick {
+    pub at: usize,
+    pub before: ThemeName,
+}
+
 pub struct App {
     pub theme: Theme,
+    /// The theme in use: keye.toml's, or the one picked with `T`.
+    pub theme_name: ThemeName,
+    pub theme_pick: Option<ThemePick>,
     /// What the terminal can show; the theme is rebuilt from it on reload.
-    depth: ColorDepth,
+    pub depth: ColorDepth,
     pub snap: Snapshot,
     source: Source,
     pub config: config::Loaded,
@@ -305,6 +316,8 @@ impl App {
         };
         let mut app = App {
             theme: Theme::from_config(depth, &config.cfg.ui),
+            theme_name: config.cfg.ui.theme,
+            theme_pick: None,
             depth,
             snap: Snapshot::default(),
             source,
@@ -582,6 +595,10 @@ impl App {
             self.filter_key(key);
             return;
         }
+        if self.theme_pick.is_some() {
+            self.theme_key(key);
+            return;
+        }
         if self.help {
             match key.code {
                 KeyCode::Char('q') => self.quit = true,
@@ -600,6 +617,12 @@ impl App {
             }
             KeyCode::Char('R') => {
                 self.reload();
+                return;
+            }
+            KeyCode::Char('T') => {
+                let at = ThemeName::ALL.iter().position(|n| *n == self.theme_name).unwrap_or(0);
+                self.theme_pick = Some(ThemePick { at, before: self.theme_name });
+                self.help = false;
                 return;
             }
             KeyCode::Char('D') if self.screen() != Screen::Doctor => {
@@ -1425,12 +1448,70 @@ impl App {
         }
     }
 
+    /// Draws with `name`'s colours from now on.
+    fn use_theme(&mut self, name: ThemeName) {
+        self.theme_name = name;
+        self.theme = Theme::new(crate::theme::palette(name), self.depth, self.config.cfg.ui.background);
+    }
+
+    /// The theme picker: ↑↓ preview, Enter keeps the theme and saves it in
+    /// keye.toml, Esc goes back to the one before.
+    fn theme_key(&mut self, key: KeyEvent) {
+        let Some(pick) = self.theme_pick else { return };
+        let n = ThemeName::ALL.len();
+        let at = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => (pick.at + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => (pick.at + 1) % n,
+            KeyCode::Home => 0,
+            KeyCode::End => n - 1,
+            KeyCode::Enter => {
+                self.theme_pick = None;
+                self.save_theme(ThemeName::ALL[pick.at]);
+                return;
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'T') => {
+                self.theme_pick = None;
+                self.use_theme(pick.before);
+                return;
+            }
+            _ => return,
+        };
+        self.theme_pick = Some(ThemePick { at, ..pick });
+        self.use_theme(ThemeName::ALL[at]);
+    }
+
+    /// Uses `name` and sets it as `theme` under `[ui]` in keye.toml.
+    fn save_theme(&mut self, name: ThemeName) {
+        self.use_theme(name);
+        if self.is_demo() {
+            self.flash(format!("theme: {} (demo: keye.toml left alone)", name.key()));
+            return;
+        }
+        let Some(path) = self.config.path.clone().or_else(config::default_path) else {
+            self.flash(format!("theme: {} until kEye quits: no home directory for keye.toml", name.key()));
+            return;
+        };
+        match config::edit(&path, |text| config::set_theme(text, name)) {
+            Ok(()) => {
+                // So R doesn't take the saved theme for a change of the file's.
+                self.config.cfg.ui.theme = name;
+                self.flash(format!("theme: {}, saved in {}", name.key(), config::tilde(&path)));
+            }
+            Err(e) => self.flash(format!("theme: {} until kEye quits; not saved: {e}", name.key())),
+        }
+    }
+
     /// `R`: re-reads keye.toml and the files it points to.
     fn reload(&mut self) {
         let view_before = self.config.cfg.ui.cpu_view;
+        let theme_before = self.config.cfg.ui.theme;
         self.config = config::load(self.config_path.as_deref());
-        self.theme = Theme::from_config(self.depth, &self.config.cfg.ui);
-        // A changed setting wins over c; an unchanged one leaves c's choice.
+        // A changed setting wins over c and T; an unchanged one leaves
+        // their choice.
+        if self.config.cfg.ui.theme != theme_before {
+            self.theme_name = self.config.cfg.ui.theme;
+        }
+        self.use_theme(self.theme_name);
         if self.config.cfg.ui.cpu_view != view_before {
             self.cpu_view = self.config.cfg.ui.cpu_view;
         }
@@ -1530,6 +1611,39 @@ mod tests {
             config_path: Some(PathBuf::from("/nonexistent/keye.toml")),
         };
         App::new(opts, ColorDepth::TrueColor)
+    }
+
+    #[test]
+    fn t_previews_themes_and_esc_goes_back() {
+        let mut app = demo_app();
+        assert_eq!(app.theme_name, ThemeName::Default);
+        app.on_key(key(KeyCode::Char('T')));
+        assert!(app.theme_pick.is_some());
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.theme_name, ThemeName::Light, "↓ previews the next one");
+        assert_eq!(
+            app.theme.fg,
+            Theme::new(crate::theme::palette(ThemeName::Light), ColorDepth::TrueColor, Default::default()).fg
+        );
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.theme_name, ThemeName::Everforest, "↑ wraps to the last");
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(!app.quit, "q closes the picker, not kEye");
+        assert_eq!((app.theme_pick.is_none(), app.theme_name), (true, ThemeName::Default));
+    }
+
+    #[test]
+    fn enter_keeps_the_picked_theme() {
+        let mut app = demo_app();
+        app.on_key(key(KeyCode::Char('T')));
+        app.on_key(key(KeyCode::End));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!((app.theme_pick.is_none(), app.theme_name), (true, ThemeName::Everforest));
+        // The demo never writes keye.toml.
+        assert!(app.message().is_some_and(|m| m.contains("demo")), "{:?}", app.message());
+        app.on_key(key(KeyCode::Char('R')));
+        assert_eq!(app.theme_name, ThemeName::Everforest, "an unchanged keye.toml keeps T's choice");
     }
 
     #[test]

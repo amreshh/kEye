@@ -11,7 +11,12 @@
 
 [ui]
 theme = "default"                 # colours: "default" (dark), "light" for light
-                                  # terminals, "contrast" (white on black, brighter)
+                                  # terminals, "contrast" (white on black, brighter),
+                                  # or "catppuccin-mocha", "catppuccin-latte",
+                                  # "dracula", "nord", "gruvbox-dark", "gruvbox-light",
+                                  # "tokyo-night", "one-dark", "solarized-dark",
+                                  # "solarized-light", "kanagawa", "everforest";
+                                  # T picks one in kEye and saves it here
 background = "terminal"           # the terminal's own, so transparency shows through;
                                   # "solid" paints kEye's dark background instead
 cpu_view = "strip"                # CPU panel: "strip" (a bar per CPU, then the total),

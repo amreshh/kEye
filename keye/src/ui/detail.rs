@@ -137,7 +137,8 @@ fn info(buf: &mut Buffer, area: Rect, app: &App, d: &ProcDetail) {
     let t = &app.theme;
     let inner = panel(buf, area, t, title(t, "Info", ""), PanelKind::Normal);
     let dim = t.fg(t.dim);
-    let w = inner.width as usize;
+    // The values' column, after an 8-wide key.
+    let vw = (inner.width as usize).saturating_sub(8);
     let kv = |k: &'static str, v: String, k2: &'static str, v2: String| {
         let mut s = vec![sp(fmt::fit(k, 8), dim)];
         if k2.is_empty() {
@@ -159,32 +160,29 @@ fn info(buf: &mut Buffer, area: Rect, app: &App, d: &ProcDetail) {
         kv("state", format!("{} {}", d.state, state_name(d.state)), "nice ", d.nice.to_string()),
         kv("threads", d.threads.to_string(), "fds  ", d.fds.map_or("-".into(), |n| n.to_string())),
         kv("start", start, "cpu time ", duration(d.cpu_secs as u64)),
-        kv("cgroup", d.cgroup.clone().unwrap_or("-".into()), "", String::new()),
+        // Paths keep their start and their end, where the name is.
+        kv("cgroup", fmt::elide(d.cgroup.as_deref().unwrap_or("-"), vw), "", String::new()),
     ];
     let exe = d.exe.clone().unwrap_or_else(|| "- (another user's process)".into());
     let deleted = exe.ends_with(" (deleted)");
+    let exe = fmt::elide(&exe, vw);
     rows.push(line(vec![sp(fmt::fit("exe", 8), dim), sp(exe, if deleted { t.fg(t.red) } else { Style::new() })]));
     for (i, l) in rows.iter().enumerate() {
         put_row(buf, inner, i as u16, l);
     }
-    // The command line wraps over what is left.
-    let mut y = rows.len() as u16;
-    if y < inner.height {
-        let text = format!("cmdline {}", d.cmdline);
-        let chars: Vec<char> = text.chars().collect();
-        for (n, chunk) in chars.chunks(w.max(1)).enumerate() {
-            if y >= inner.height {
-                break;
-            }
-            let s: String = chunk.iter().collect();
-            let spans = if n == 0 && s.len() >= 8 {
-                vec![sp(s[..7].to_string(), dim), sp(s[7..].to_string(), Style::new())]
-            } else {
-                vec![sp(s, Style::new())]
-            };
-            put_row(buf, inner, y, &line(spans));
-            y += 1;
+    // The command line wraps at spaces over what is left, under the values.
+    let y = rows.len() as u16;
+    let room = inner.height.saturating_sub(y) as usize;
+    let mut lines = fmt::wrap_words(&d.cmdline, vw);
+    if lines.len() > room && room > 0 {
+        lines.truncate(room);
+        if let Some(last) = lines.last_mut() {
+            *last = format!("{}…", fmt::fit(last, vw.saturating_sub(1)).trim_end());
         }
+    }
+    for (n, l) in lines.into_iter().take(room).enumerate() {
+        let key = if n == 0 { "cmdline " } else { "        " };
+        put_row(buf, inner, y + n as u16, &line(vec![sp(key, dim), sp(l, Style::new())]));
     }
 }
 
@@ -482,8 +480,11 @@ pub(super) fn connections(buf: &mut Buffer, area: Rect, app: &App, d: &ProcDetai
         let win = window(app);
         let ch = (inner.height / 6).clamp(2, 5);
         for (name, h, c) in [("▼ rx", &d.rx_hist, t.blue), ("▲ tx", &d.tx_hist, t.orange)] {
-            let peak = win.peak(h).max(1024.0);
-            put_row(buf, inner, top, &line(vec![sp(format!("{name} · pk {}", fmt::rate(peak as f64)), t.fg(c))]));
+            // The axis has a floor of 1 KB/s; the label is the real peak.
+            let real = win.peak(h);
+            let peak = real.max(1024.0);
+            let label = if real < 0.5 { "none".to_string() } else { format!("pk {}", fmt::rate(real as f64)) };
+            put_row(buf, inner, top, &line(vec![sp(format!("{name} · {label}"), t.fg(c))]));
             let plot = Rect { y: inner.y + top + 1, height: ch, ..inner };
             let vals: Vec<f32> = win.columns(h, plot.width as usize).into_iter().map(|v| v / peak).collect();
             area_chart(buf, plot, &vals, t.fg(c));
@@ -497,7 +498,8 @@ pub(super) fn connections(buf: &mut Buffer, area: Rect, app: &App, d: &ProcDetai
     let ew = 24;
     // PROTO REMOTE CC SNI/INFO ENCRYPTION RX/s TX/s TOTAL
     let fixed = 7 + 1 + rw + 1 + 3 + 1 + 1 + ew + 1 + 7 + 7 + 7;
-    let iw = w.saturating_sub(fixed).clamp(8, 40);
+    // The server name gets the rest of the width.
+    let iw = w.saturating_sub(fixed).max(8);
     let header = format!(
         "{} {} {} {} {}{}{}{}",
         cell("PROTO", 7, false),

@@ -470,11 +470,11 @@ jobs:
         run: cargo run --locked --quiet --package xtask -- build --release --locked
 
       # The binary, the license, the README and the example config, as
-      # keye-<version>-x86_64-linux-gnu.tar.gz with its SHA-256; the Debian
-      # package, keye_<version>_amd64.deb (packaging/deb/build.sh), with
-      # its SHA-256; and the oldest glibc the binary runs with (its newest
-      # symbol version), for the release notes. Builds that aren't releases
-      # are Cargo.toml's version +git and the commit.
+      # keye-<version>-x86_64-linux-gnu.tar.gz with its SHA-256, and the
+      # oldest glibc the binary runs with (its newest symbol version), for
+      # the release notes. Builds that aren't releases are named by the
+      # commit. (packaging/deb/build.sh can make a Debian package, but
+      # releases have only the binary for now.)
       - name: Package
         id: package
         env:
@@ -487,13 +487,6 @@ jobs:
           tar -C "$dist" -czf "$dist/$name.tar.gz" "$name"
           rm -r "${dist:?}/$name"
           (cd "$dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          deb=$(MAINTAINER="$GITHUB_REPOSITORY_OWNER <https://github.com/$GITHUB_REPOSITORY/issues>" \
-            packaging/deb/build.sh target/release/keye "${VERSION:-$cargo_version+git${SHA:0:12}}" "$dist")
-          (cd "$dist" && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256")
-          echo "deb=$deb" >> "$GITHUB_OUTPUT"
-          dpkg-deb --info "$deb"
-          dpkg-deb --contents "$deb"
           glibc=$(objdump -T target/release/keye | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -1)
           echo "glibc=$glibc" >> "$GITHUB_OUTPUT"
           cat "$dist/$name.tar.gz.sha256"
@@ -514,7 +507,6 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           GLIBC: ${{ steps.package.outputs.glibc }}
-          DEB: ${{ steps.package.outputs.deb }}
         run: |
           bin=target/release/keye
           report="$RUNNER_TEMP/check.txt"
@@ -571,20 +563,6 @@ jobs:
           }
           # Its own cost, live with eBPF for 20 seconds: --bench exits 1
           # over the budget (1% of a core, 30 MB resident).
-          # The Debian package installs and runs; installed again (an
-          # upgrade, to dpkg), /usr/bin/keye keeps the capabilities it was
-          # given (its preinst and postinst). Removed after.
-          deb() {
-            local caps
-            sudo dpkg -i "$DEB" > /dev/null || return 1
-            /usr/bin/keye --version | grep -q '^keye ' || return 1
-            sudo setcap cap_bpf,cap_perfmon,cap_net_admin+ep /usr/bin/keye || return 1
-            sudo dpkg -i "$DEB" > /dev/null || return 1
-            caps=$(getcap /usr/bin/keye)
-            echo "after an upgrade: $caps"
-            sudo dpkg -r keye > /dev/null || return 1
-            [[ "$caps" == *cap_bpf* ]]
-          }
           bench_report="$RUNNER_TEMP/bench.txt"
           bench() {
             local s=0
@@ -602,7 +580,6 @@ jobs:
           check "\`keye --demo\` runs and draws its screen" demo
           check "\`sudo keye\` runs live with eBPF and draws its screen" live
           check "\`sudo keye --bench\`: under 1% of a core and 30 MB resident, live with eBPF" bench
-          check "The .deb installs, \`/usr/bin/keye\` runs, an upgrade keeps capabilities an admin set" deb
 
           size=$(stat -c %s "$bin")
           mb=$(awk -v b="$size" 'BEGIN { printf "%.1f", b / 1e6 }')
@@ -716,9 +693,8 @@ jobs:
           GLIBC: ${{ needs.build.outputs.glibc }}
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=$NEXT; fi
-          files=("$RUNNER_TEMP"/dist/*.tar.gz "$RUNNER_TEMP"/dist/*.tar.gz.sha256 "$RUNNER_TEMP"/dist/*.deb "$RUNNER_TEMP"/dist/*.deb.sha256)
+          files=("$RUNNER_TEMP"/dist/*.tar.gz "$RUNNER_TEMP"/dist/*.tar.gz.sha256)
           name=$(basename "${files[0]}" .tar.gz)
-          deb=$(basename "$RUNNER_TEMP"/dist/*.deb)
           # How to install it, before the notes.
           {
             echo "## Install"
@@ -729,13 +705,6 @@ jobs:
             echo "sha256sum -c $name.tar.gz.sha256"
             echo "tar -xzf $name.tar.gz"
             echo "sudo ./$name/keye"
-            echo '```'
-            echo
-            echo "On Debian or Ubuntu with glibc $GLIBC or newer, \`$deb\` installs it as \`/usr/bin/keye\`:"
-            echo
-            echo '```sh'
-            echo "sha256sum -c $deb.sha256"
-            echo "sudo apt install ./$deb"
             echo '```'
             echo
             echo "On Arch Linux, the PKGBUILDs in [packaging/aur](https://github.com/$GITHUB_REPOSITORY/tree/$tag/packaging/aur) build it from source."

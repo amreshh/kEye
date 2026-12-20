@@ -20,7 +20,8 @@ pub mod ssh;
 pub mod tls;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use keye_common::{FlowHeader, SockStats, cstr_bytes, dir};
@@ -105,6 +106,10 @@ struct Sock {
     /// The other side's SSH software.
     peer_software: Option<String>,
     http_host: Option<String>,
+    /// Its first sampled bytes were TLS application data, not a
+    /// handshake: it was open before kEye started, so only kEye's own
+    /// lookups of the model APIs can name it.
+    mid_stream: bool,
     /// A request line or method, for the INFO column.
     info: Option<String>,
     tx: u64,
@@ -132,6 +137,7 @@ impl Sock {
             kex_sent: None,
             kex_recv: None,
             peer_software: None,
+            mid_stream: false,
             http_host: None,
             info: None,
             tx: 0,
@@ -183,6 +189,23 @@ pub fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// The AI agents' model APIs, by name: [`FlowTracker`] looks them up so
+/// that a connection made before kEye started still has its host.
+pub const API_HOSTS: &[&str] = &[
+    "api.anthropic.com",
+    "claude.ai",
+    "api.openai.com",
+    "chatgpt.com",
+    "api2.cursor.sh",
+    "generativelanguage.googleapis.com",
+    "api.mistral.ai",
+    "api.deepseek.com",
+    "openrouter.ai",
+    "api.groq.com",
+    "api.x.ai",
+    "api.githubcopilot.com",
+];
+
 #[derive(Default)]
 pub struct FlowTracker {
     socks: HashMap<u64, Sock>,
@@ -191,6 +214,12 @@ pub struct FlowTracker {
     at: Option<Instant>,
     /// What DNS answers named each address, for peers without a server name.
     names: HashMap<IpAddr, (String, Instant)>,
+    /// The model APIs' addresses, from kEye's own lookups: names for
+    /// connections made before kEye started, whose handshake and DNS
+    /// answer it never saw. Used after `names`.
+    api_names: HashMap<IpAddr, String>,
+    api_lookup: Option<Receiver<HashMap<IpAddr, String>>>,
+    api_at: Option<Instant>,
     dns: VecDeque<DnsRow>,
     questions: VecDeque<Instant>,
     /// Local ports something listens on: sockets using them are servers.
@@ -274,6 +303,10 @@ impl FlowTracker {
                 self.dns_message(h.cookie, m, pid, comm, now, wall);
             }
             return;
+        }
+        if s.seen.is_none() {
+            // A new connection starts with its handshake (0x16).
+            s.mid_stream = tcp && tls::looks_like(data) && data[0] == 0x17;
         }
         if s.seen.is_none() || s.seen == Some(Proto::Raw) {
             s.seen = Some(detect::by_bytes(data, tcp, service).unwrap_or(Proto::Raw));
@@ -403,7 +436,16 @@ impl FlowTracker {
         match s.remote {
             Some(r) => match self.names.get(&r.ip()) {
                 Some((name, _)) => name.clone(),
-                None => r.to_string(),
+                // Only for a connection from before kEye started: these
+                // hosts share CDN addresses with other sites, and a new
+                // connection that hides its name (ECH, no DNS kEye saw)
+                // must not pass for a model API.
+                None => self
+                    .api_names
+                    .get(&r.ip())
+                    .filter(|_| s.mid_stream && s.hello.is_none())
+                    .cloned()
+                    .unwrap_or_else(|| r.to_string()),
             },
             None => "-".into(),
         }
@@ -528,7 +570,40 @@ impl FlowTracker {
 
     /// The connections, the per-protocol totals and the DNS log, into the
     /// snapshot. Also forgets what is long gone.
+    /// Looks up [`API_HOSTS`] on a thread every 10 minutes, through the
+    /// system's resolver, and takes the answers when they arrive.
+    fn lookup_apis(&mut self, now: Instant) {
+        if let Some(rx) = &self.api_lookup
+            && let Ok(names) = rx.try_recv()
+        {
+            self.api_names = names;
+            self.api_lookup = None;
+        }
+        // Tests set `api_names` themselves: they never touch the network.
+        if cfg!(test)
+            || self.api_lookup.is_some()
+            || self.api_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(600))
+        {
+            return;
+        }
+        self.api_at = Some(now);
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new().name("keye-api-lookup".into()).spawn(move || {
+            let mut names = HashMap::new();
+            for host in API_HOSTS {
+                for a in (*host, 443).to_socket_addrs().into_iter().flatten() {
+                    names.entry(a.ip()).or_insert_with(|| host.to_string());
+                }
+            }
+            let _ = tx.send(names);
+        });
+        if started.is_ok() {
+            self.api_lookup = Some(rx);
+        }
+    }
+
     pub fn fill(&mut self, snap: &mut Snapshot, now: Instant) {
+        self.lookup_apis(now);
         let procs: HashMap<u32, &str> = snap.procs.list.iter().map(|p| (p.pid, p.comm.as_str())).collect();
         let mut by_proto: HashMap<&'static str, f64> = HashMap::new();
         let mut conns = Vec::new();
@@ -796,6 +871,38 @@ mod tests {
         );
         let c = snap.net.conns.unwrap().into_iter().find(|c| c.remote.starts_with("151.")).unwrap();
         assert_eq!(c.peer, "static.crates.io");
+    }
+
+    #[test]
+    fn connections_from_before_keye_are_named_by_its_api_lookup() {
+        let mut t = FlowTracker::default();
+        let t0 = Instant::now();
+        t.api_names.insert("160.79.104.10".parse().unwrap(), "api.anthropic.com".into());
+        // Mid-stream: no handshake, no DNS answer kEye saw.
+        t.counters(&[(12, stats(8136, "claude", 900, 300)), (13, stats(8136, "claude", 10, 10))], t0);
+        let tls = b"\x17\x03\x03\x00\x10";
+        t.sample(&record(12, true, a("10.0.0.2:40200"), a("160.79.104.10:443"), tls), t0, 0, 0);
+        t.sample(&record(13, true, a("10.0.0.2:40201"), a("35.190.46.17:443"), tls), t0, 0, 0);
+        let mut snap = Snapshot::default();
+        t.fill(&mut snap, t0);
+        let conns = snap.net.conns.unwrap();
+        let peer = |ip: &str| conns.iter().find(|c| c.remote.starts_with(ip)).unwrap().peer.clone();
+        assert_eq!(peer("160."), "api.anthropic.com");
+        assert_eq!(peer("35."), "35.190.46.17:443", "no name: the address");
+    }
+
+    #[test]
+    fn a_new_connection_hiding_its_name_is_never_a_model_api() {
+        let mut t = FlowTracker::default();
+        let t0 = Instant::now();
+        t.api_names.insert("104.18.32.47".parse().unwrap(), "chatgpt.com".into());
+        t.counters(&[(12, stats(9000, "curl", 900, 300))], t0);
+        // A handshake with no server name, to an address the API shares.
+        let hello = tls::tests::client_hello_bytes("", &[], &[]);
+        t.sample(&record(12, true, a("10.0.0.2:40200"), a("104.18.32.47:443"), &hello), t0, 0, 0);
+        let mut snap = Snapshot::default();
+        t.fill(&mut snap, t0);
+        assert_eq!(snap.net.conns.unwrap()[0].peer, "104.18.32.47:443");
     }
 
     #[test]
