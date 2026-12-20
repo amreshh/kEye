@@ -24,6 +24,7 @@ pub mod intel;
 pub mod isolation;
 mod kernel;
 pub mod logins;
+mod notify;
 pub mod rules;
 mod sha256;
 pub mod yaml;
@@ -135,6 +136,9 @@ pub struct Inputs<'a> {
 struct Raised {
     alert: Alert,
     exe: Option<String>,
+    /// Raised this update: its parents are filled in, and it goes out,
+    /// at the end of the update.
+    pending: bool,
 }
 
 /// What the engine knows about one process.
@@ -184,6 +188,8 @@ struct PendingCred {
 const MAX_ALERTS: usize = 1000;
 const MAX_TRAIL: usize = 5000;
 const MAX_ROWS: usize = 200;
+/// Parents an alert keeps: enough for `tmux → zsh → claude → bash`.
+const MAX_PARENTS: usize = 6;
 /// Seconds at high CPU before an unknown binary is reported.
 const HOT_FOR: i64 = 300;
 
@@ -196,6 +202,8 @@ pub struct Engine {
     config_status: Status,
     cfg: config::Config,
     raised: VecDeque<Raised>,
+    /// Open alerts raised so far, by severity: low, medium, high.
+    raised_count: [u64; 3],
     keys: HashSet<(u32, String)>,
     procs: HashMap<u32, Track>,
     execs: HashMap<u32, ExecInfo>,
@@ -262,6 +270,7 @@ impl Engine {
             config_status: Status::Missing,
             cfg: config::Config::default(),
             raised: VecDeque::new(),
+            raised_count: [0; 3],
             keys: HashSet::new(),
             procs: HashMap::new(),
             execs: HashMap::new(),
@@ -419,8 +428,58 @@ impl Engine {
                 );
             }
         }
+        self.deliver(snap, &idx);
         self.forget(snap, inp.now_epoch);
         self.fill(snap, &idx, &inp);
+    }
+
+    /// Gives the alerts raised this update their parents, and sends the
+    /// open ones out.
+    fn deliver(&mut self, snap: &Snapshot, idx: &HashMap<u32, usize>) {
+        let new = self.raised.iter().rev().take_while(|r| r.pending).count();
+        let at = self.raised.len() - new;
+        for i in at..self.raised.len() {
+            let pid = self.raised[i].alert.pid;
+            let parents = if pid == 0 { Vec::new() } else { self.parents(pid, snap, idx) };
+            let r = &mut self.raised[i];
+            r.pending = false;
+            r.alert.parents = parents;
+            if !r.alert.allowlisted {
+                self.raised_count[r.alert.severity as usize] += 1;
+                self.export.send(&r.alert, r.exe.as_deref());
+            }
+        }
+        self.export.flush(Instant::now());
+    }
+
+    /// Ancestors of `pid`, nearest first, up to `max`; init ends the walk.
+    fn ancestors(&self, pid: u32, snap: &Snapshot, idx: &HashMap<u32, usize>, max: usize) -> Vec<u32> {
+        let mut chain = Vec::new();
+        let mut cur = self.parent_of(pid, snap, idx);
+        while let Some(p) = cur {
+            if p == 0 || p == pid || chain.contains(&p) || chain.len() >= max {
+                break;
+            }
+            chain.push(p);
+            if p == 1 {
+                break;
+            }
+            cur = self.parent_of(p, snap, idx);
+        }
+        chain
+    }
+
+    /// An alert's parents, root first, without init: what an alert row
+    /// shows as `tmux → zsh → claude → bash`.
+    fn parents(&self, pid: u32, snap: &Snapshot, idx: &HashMap<u32, usize>) -> Vec<(u32, String)> {
+        let mut out: Vec<(u32, String)> = self
+            .ancestors(pid, snap, idx, MAX_PARENTS)
+            .into_iter()
+            .filter(|&p| p > 1)
+            .map(|p| (p, self.name_of(p, snap, idx).unwrap_or_else(|| "?".into())))
+            .collect();
+        out.reverse();
+        out
     }
 
     // ── raising ──────────────────────────────────────────────────────────
@@ -455,11 +514,9 @@ impl Engine {
             source,
             reason: reason.clone(),
             allowlisted,
+            parents: Vec::new(),
         };
-        if !allowlisted {
-            self.export.send(&alert, exe);
-        }
-        self.raised.push_back(Raised { alert, exe: exe.map(str::to_string) });
+        self.raised.push_back(Raised { alert, exe: exe.map(str::to_string), pending: true });
         while self.raised.len() > MAX_ALERTS {
             self.raised.pop_front();
         }
@@ -1743,6 +1800,7 @@ impl Engine {
         let boot = inp.now_epoch as f64 - inp.uptime;
         snap.alerts.list = self.raised.iter().rev().take(MAX_ROWS).map(|r| r.alert.clone()).collect();
         snap.alerts.rules = if self.enabled && self.builtin { builtin_rules(inp.hooks) } else { 0 };
+        snap.alerts.raised = self.raised_count;
         snap.alerts.sources = self.sources(inp.hooks);
         let open: HashMap<u32, i64> = self
             .raised
@@ -1852,18 +1910,7 @@ impl Engine {
     fn flagged(&mut self, pid: u32, snap: &Snapshot, idx: &HashMap<u32, usize>) -> Flagged {
         let proc_ = idx.get(&pid).map(|&i| &snap.procs.list[i]);
         // Ancestors, nearest first.
-        let mut chain = Vec::new();
-        let mut cur = self.parent_of(pid, snap, idx);
-        while let Some(p) = cur {
-            if p == 0 || chain.contains(&p) || chain.len() > 16 {
-                break;
-            }
-            chain.push(p);
-            if p == 1 {
-                break;
-            }
-            cur = self.parent_of(p, snap, idx);
-        }
+        let chain = self.ancestors(pid, snap, idx, 17);
         let mut findings: Vec<Alert> = Vec::new();
         for r in self.raised.iter().rev() {
             let a = &r.alert;

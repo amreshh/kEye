@@ -10,7 +10,7 @@ use ratatui::text::Line;
 use super::widgets::{PanelKind, fill_row, panel, put_row, sp};
 use crate::app::App;
 use crate::fmt;
-use crate::state::{Health, Severity};
+use crate::state::{Alert, Health, Severity};
 
 pub const ALERTS_KEYS: &[(&str, &str)] = &[
     ("Esc", "back"),
@@ -72,19 +72,23 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             Severity::High => t.fg(t.red),
             _ => t.fg(t.yellow),
         };
+        let mut tail = vec![sp(a.name.clone(), Style::new()), sp(format!("  {}", a.rule), t.fg(t.dim))];
+        if let Some(tech) = &a.technique {
+            tail.push(sp(format!(" · {tech}"), t.fg(t.dim)));
+        }
+        if a.allowlisted {
+            tail.push(sp("  ✓ allowlisted", t.fg(t.green)));
+        }
+        let head = format!("{} {} {} ", a.time, a.severity.label(), a.pid);
+        let used = fmt::width(&head) + tail.iter().map(|s| fmt::width(&s.content)).sum::<usize>();
         let mut first_line = vec![
             sp(a.time.clone(), t.fg(t.dim)),
             sp(" ", Style::new()),
             sp(a.severity.label(), sev),
-            sp(format!(" {} {}", a.pid, a.name), Style::new()),
-            sp(format!("  {}", a.rule), t.fg(t.dim)),
+            sp(format!(" {} ", a.pid), Style::new()),
+            sp(lineage(a, (inner.width as usize).saturating_sub(used)), t.fg(t.dim)),
         ];
-        if let Some(tech) = &a.technique {
-            first_line.push(sp(format!(" · {tech}"), t.fg(t.dim)));
-        }
-        if a.allowlisted {
-            first_line.push(sp("  ✓ allowlisted", t.fg(t.green)));
-        }
+        first_line.extend(tail);
         put_row(buf, inner, row, &Line::from(first_line));
         if !a.allowlisted {
             let l = Line::from(vec![
@@ -96,6 +100,29 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
         row += h;
     }
     sources_line(buf, Rect { y: inner.y + inner.height - 1, height: 1, ..inner }, app);
+}
+
+/// The alert's parents as `tmux → zsh → bash → `, to go before its
+/// process name, in at most `room` columns: the nearest parents stay, and
+/// `… → ` stands for those left out.
+pub fn lineage(a: &Alert, room: usize) -> String {
+    const ARROW: &str = " → ";
+    let names: Vec<String> = a.parents.iter().map(|(_, n)| fmt::sanitize(n)).collect();
+    for skip in 0..=names.len() {
+        let kept = &names[skip..];
+        if kept.is_empty() {
+            break;
+        }
+        let mut s = if skip > 0 { format!("…{ARROW}") } else { String::new() };
+        for n in kept {
+            s.push_str(n);
+            s.push_str(ARROW);
+        }
+        if fmt::width(&s) <= room {
+            return s;
+        }
+    }
+    String::new()
 }
 
 /// How the detection sources are: how many work, fail or are not set.
@@ -128,6 +155,26 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
 
     use crate::ui::testing::{demo_app, key, screen};
+
+    #[test]
+    fn lineage_keeps_the_nearest_parents() {
+        let a = crate::state::Alert {
+            parents: vec![(1, "tmux".into()), (2, "zsh".into()), (3, "claude".into()), (4, "bash".into())],
+            ..Default::default()
+        };
+        assert_eq!(super::lineage(&a, 80), "tmux → zsh → claude → bash → ");
+        assert_eq!(super::lineage(&a, 20), "… → claude → bash → ");
+        assert_eq!(super::lineage(&a, 3), "");
+        assert_eq!(super::lineage(&crate::state::Alert::default(), 80), "");
+    }
+
+    #[test]
+    fn rows_show_the_parent_chain() {
+        let mut app = demo_app();
+        app.on_key(key(KeyCode::Char('!')));
+        let out = screen(&mut app, 140, 30);
+        assert!(out.contains("nginx → nginx → sh → sh → [kworker/u8:2]"), "{out}");
+    }
 
     #[test]
     fn bang_lists_every_alert() {

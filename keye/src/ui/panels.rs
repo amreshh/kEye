@@ -977,11 +977,14 @@ pub fn alerts(buf: &mut Buffer, area: Rect, app: &App) {
             crate::state::Severity::High => t.fg(t.red),
             _ => t.fg(t.yellow),
         };
+        let name = fmt::fit(&a.name, 16).trim_end().to_string();
+        let used = fmt::width(&format!("{} {:<4} {} {name}  {}", a.time, a.severity.label(), a.pid, a.rule));
         let head = line(vec![
             sp(a.time.clone(), dim),
             sp(format!(" {:<4}", a.severity.label()), sev),
             sp(format!(" {} ", a.pid), Style::new()),
-            sp(fmt::fit(&a.name, 16).trim_end().to_string(), Style::new()),
+            sp(super::alerts::lineage(a, w.saturating_sub(used)), dim),
+            sp(name, Style::new()),
             sp(format!("  {}", a.rule), dim),
         ]);
         put_row(buf, inner, 2 * i as u16, &head);

@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
+use super::notify::Notifier;
 use crate::config;
 use crate::fmt;
 use crate::state::{Alert, ExportInfo, Severity};
@@ -20,6 +21,7 @@ const FACILITY_AUTH: u8 = 4;
 pub struct Export {
     jsonl: Option<Jsonl>,
     syslog: Option<Syslog>,
+    notify: Option<Notifier>,
     host: String,
 }
 
@@ -47,7 +49,8 @@ impl Export {
             Jsonl { shown: config::tilde(&path), path, file: None, written: 0, error: None }
         });
         let syslog = c.syslog.then(|| Syslog { sock: None, target: PathBuf::from("/dev/log"), sent: 0, error: None });
-        let mut e = Export { jsonl, syslog, host };
+        let notify = (c.notify != config::Notify::Off).then(|| Notifier::new(c.notify));
+        let mut e = Export { jsonl, syslog, notify, host };
         // Open now, so a bad path shows before the first alert.
         if let Some(j) = &mut e.jsonl {
             j.open();
@@ -66,6 +69,17 @@ impl Export {
         if let Some(s) = &mut self.syslog {
             s.send(&syslog_line(a, std::process::id()));
         }
+        if let Some(n) = &mut self.notify {
+            n.push(a);
+        }
+    }
+
+    /// Sends the desktop notification for what [`Export::send`] queued,
+    /// once the last is old enough.
+    pub fn flush(&mut self, now: std::time::Instant) {
+        if let Some(n) = &mut self.notify {
+            n.flush(now);
+        }
     }
 
     pub fn info(&self) -> ExportInfo {
@@ -82,6 +96,15 @@ impl Export {
             syslog: self.syslog.as_ref().map(|s| match &s.error {
                 Some(e) => Err(e.clone()),
                 None => Ok(s.sent),
+            }),
+            notify: self.notify.as_ref().map(|n| {
+                (
+                    n.level().label().to_string(),
+                    match &n.error {
+                        Some(e) => Err(e.clone()),
+                        None => Ok(n.sent),
+                    },
+                )
             }),
         }
     }
@@ -215,6 +238,11 @@ pub fn json_line(a: &Alert, exe: Option<&str>, host: &str) -> String {
         field("exe", fmt::json_str(e));
     }
     field("reason", fmt::json_str(&a.reason));
+    if !a.parents.is_empty() {
+        let list: Vec<String> =
+            a.parents.iter().map(|(pid, name)| format!("{{\"pid\":{pid},\"name\":{}}}", fmt::json_str(name))).collect();
+        field("parents", format!("[{}]", list.join(",")));
+    }
     out.push_str("}\n");
     out
 }
@@ -257,6 +285,7 @@ mod tests {
             source: AlertSource::Local,
             reason: "started from /tmp; \"gone\"\nnow".into(),
             allowlisted: false,
+            parents: vec![(812, "sshd".into()), (9140, "sh".into())],
         }
     }
 
@@ -274,6 +303,7 @@ mod tests {
             "\"pid\":9123",
             "\"exe\":\"/tmp/.x/kworker\"",
             "\"reason\":\"started from /tmp; \\\"gone\\\"\\nnow\"",
+            "\"parents\":[{\"pid\":812,\"name\":\"sshd\"},{\"pid\":9140,\"name\":\"sh\"}]",
         ] {
             assert!(l.contains(part), "{part} in {l}");
         }
@@ -296,7 +326,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("keye-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sub/alerts.jsonl");
-        let mut e = Export::new(&config::Export { jsonl: Some(path.display().to_string()), syslog: false });
+        let mut e = Export::new(&config::Export {
+            jsonl: Some(path.display().to_string()),
+            syslog: false,
+            ..Default::default()
+        });
         e.send(&alert(), None);
         e.send(&alert(), None);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -306,10 +340,14 @@ mod tests {
         assert_eq!(e.info().jsonl.unwrap().1, Ok(2));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let bad = Export::new(&config::Export { jsonl: Some("/proc/keye-no/alerts.jsonl".into()), syslog: false });
+        let bad = Export::new(&config::Export {
+            jsonl: Some("/proc/keye-no/alerts.jsonl".into()),
+            syslog: false,
+            ..Default::default()
+        });
         assert!(bad.info().jsonl.unwrap().1.is_err());
 
-        let mut s = Export::new(&config::Export { jsonl: None, syslog: true });
+        let mut s = Export::new(&config::Export { jsonl: None, syslog: true, ..Default::default() });
         if let Some(sl) = &mut s.syslog {
             sl.target = dir.join("no-socket");
         }

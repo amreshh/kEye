@@ -5,9 +5,15 @@
 //! or in this mode (for example per-process network needs eBPF), and the UI
 //! shows that rather than a zero.
 
+use serde::{Deserialize, Serialize};
+
 use crate::history::{History, Ring};
 
-#[derive(Clone, Debug, Default)]
+/// A label from a fixed set (`3D`, `net`, `open`). An alias, so that
+/// serde reads it with [`crate::record::intern`] instead of borrowing.
+pub type Label = &'static str;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Local time of the sample, `14:32:07`.
     pub clock: String,
@@ -34,7 +40,7 @@ pub struct Snapshot {
 
 /// AI coding agents at work: one session per agent process and what it
 /// started.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Agents {
     pub sessions: Vec<AgentSession>,
     /// Risk alerts of every session, newest first.
@@ -50,7 +56,7 @@ pub struct Agents {
     pub scoped: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentSession {
     /// The agent's process.
     pub pid: u32,
@@ -84,7 +90,7 @@ pub struct AgentSession {
     pub timeline: Vec<TimelineRow>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     #[default]
     In,
@@ -94,7 +100,7 @@ pub enum Scope {
     Elsewhere,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimelineKind {
     #[default]
     Exec,
@@ -116,7 +122,7 @@ impl TimelineKind {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimelineRow {
     pub time: String,
     pub kind: TimelineKind,
@@ -125,7 +131,7 @@ pub struct TimelineRow {
     pub mark: Mark,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentAlert {
     pub time: String,
     pub severity: Severity,
@@ -141,7 +147,7 @@ pub struct AgentAlert {
 }
 
 /// Installed Flatpak apps: what each may do and what it did.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Flatpaks {
     /// Running first.
     pub apps: Vec<FlatpakApp>,
@@ -149,7 +155,7 @@ pub struct Flatpaks {
 }
 
 /// How much a permission weakens a sandbox.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Weight {
     #[default]
     Normal,
@@ -158,7 +164,7 @@ pub enum Weight {
     Host,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FlatpakApp {
     pub id: String,
     pub version: Option<String>,
@@ -185,10 +191,11 @@ pub struct FlatpakApp {
 }
 
 /// A line of the allowed-vs-used table.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PermRow {
     /// `network`, `filesystem`; empty under the first row of a section.
-    pub section: &'static str,
+    #[serde(deserialize_with = "crate::record::intern")]
+    pub section: Label,
     pub allowed: String,
     pub weight: Weight,
     /// `Some(true)` used, `Some(false)` never used, `None` not watched.
@@ -199,7 +206,7 @@ pub struct PermRow {
 }
 
 /// Something an app reached outside its sandbox.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OutsideRow {
     pub time: String,
     pub what: String,
@@ -209,7 +216,7 @@ pub struct OutsideRow {
 }
 
 /// Containers and sandboxes, from cgroups and namespaces.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Containers {
     /// Busiest first, the host last.
     pub groups: Vec<Group>,
@@ -248,7 +255,7 @@ impl Containers {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GroupKind {
     Docker,
     Podman,
@@ -304,7 +311,7 @@ impl GroupKind {
 }
 
 /// A process of a group, for its tree.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Member {
     pub pid: u32,
     pub ppid: u32,
@@ -313,19 +320,20 @@ pub struct Member {
 }
 
 /// A process in a host namespace that its sandbox does not share.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Escape {
     pub pid: u32,
     pub start: u64,
     /// `net` or `mnt`.
-    pub ns: &'static str,
+    #[serde(deserialize_with = "crate::record::intern")]
+    pub ns: Label,
     /// Seen moving with setns(); otherwise found under a parent inside.
     pub moved: bool,
     /// Its parent escaped first: part of the same escape.
     pub inherited: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Group {
     /// `docker:<id>`, `bwrap:<pid>`, `host`.
     pub key: String,
@@ -382,7 +390,7 @@ impl Group {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Host {
     pub hostname: String,
     pub uptime_secs: u64,
@@ -392,7 +400,7 @@ pub struct Host {
     pub running: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Cpu {
     /// Busy percentage of the whole machine, 0–100.
     pub total: f32,
@@ -419,7 +427,7 @@ pub struct Cpu {
 
 /// The logical CPUs in groups that share an L3 cache (or P- and E-cores),
 /// and the physical cores.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Topology {
     /// One group with an empty label when there is nothing to tell apart.
     pub groups: Vec<CpuGroup>,
@@ -427,7 +435,7 @@ pub struct Topology {
     pub cores: Vec<Vec<usize>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CpuGroup {
     /// `CCD0`, `P-cores`.
     pub label: String,
@@ -435,7 +443,7 @@ pub struct CpuGroup {
 }
 
 /// One busy CPU while the rest are not: a single thread at work.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Hot {
     pub cpu: u16,
     pub pct: f32,
@@ -453,7 +461,7 @@ impl Hot {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Mem {
     pub total: u64,
     pub used: u64,
@@ -468,7 +476,7 @@ pub struct Mem {
     pub cache_history: History,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Gpu {
     pub name: String,
     pub temp_c: Option<f32>,
@@ -482,14 +490,15 @@ pub struct Gpu {
     pub source: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Engine {
-    pub label: &'static str,
+    #[serde(deserialize_with = "crate::record::intern")]
+    pub label: Label,
     pub pct: Option<f32>,
     pub history: History,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GpuProc {
     pub pid: u32,
     pub comm: String,
@@ -498,7 +507,7 @@ pub struct GpuProc {
     pub vram: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Net {
     /// The default route's interface, whose traffic the graph shows.
     pub iface: Option<String>,
@@ -520,14 +529,14 @@ pub struct Net {
     pub flows: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Iface {
     pub name: String,
     pub rx_bps: f64,
     pub tx_bps: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Talker {
     pub pid: u32,
     pub comm: String,
@@ -535,13 +544,13 @@ pub struct Talker {
     pub tx_bps: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProtoRate {
     pub name: String,
     pub bps: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Conn {
     pub pid: u32,
     pub comm: String,
@@ -566,7 +575,7 @@ pub struct Conn {
     pub flagged: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncLevel {
     #[default]
     Strong,
@@ -576,7 +585,7 @@ pub enum EncLevel {
     Weak,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Encryption {
     /// `TLS1.3 AES128-GCM`, `SSH chacha20 mlkem768x25519`, `none (plain DNS)`.
     pub text: String,
@@ -584,7 +593,7 @@ pub struct Encryption {
 }
 
 /// What the security screen shows.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Security {
     /// Listening TCP sockets and bound UDP ones, from `sock_diag`, so
     /// known without eBPF too.
@@ -613,16 +622,19 @@ pub struct Security {
 }
 
 /// Where alerts go besides the screen.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ExportInfo {
     /// The JSONL file, and how many alerts went in or why none can.
     pub jsonl: Option<(String, Result<u64, String>)>,
     /// `None` when off.
     pub syslog: Option<Result<u64, String>>,
+    /// Desktop notifications: the level, and how many went out or why
+    /// none can. `None` when off.
+    pub notify: Option<(String, Result<u64, String>)>,
 }
 
 /// How a security row is coloured.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mark {
     /// Expected: shown plainly, its note dim.
     #[default]
@@ -635,20 +647,21 @@ pub enum Mark {
     Bad,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FileRow {
     pub time: String,
     pub pid: u32,
     pub process: String,
     /// `write`, `create`, `append`, `rename`, `link` or `read`.
-    pub op: &'static str,
+    #[serde(deserialize_with = "crate::record::intern")]
+    pub op: Label,
     pub path: String,
     /// `pkg`, `(owner)`, the rule that fired.
     pub note: Option<String>,
     pub mark: Mark,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PrivRow {
     pub time: String,
     pub pid: u32,
@@ -660,7 +673,7 @@ pub struct PrivRow {
     pub mark: Mark,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KernelRow {
     pub time: String,
     /// The process or tool, when known.
@@ -673,7 +686,7 @@ pub struct KernelRow {
 }
 
 /// SSH logins, su and sudo, and new terminals.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Logins {
     pub rows: Vec<LoginRow>,
     pub active_ssh: u32,
@@ -685,7 +698,7 @@ pub struct Logins {
     pub note: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoginRow {
     pub time: String,
     pub user: String,
@@ -701,7 +714,7 @@ pub struct LoginRow {
 
 /// What the baseline knows: first-time binaries, ports and countries
 /// raise alerts once it has learnt for `days` days.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BaselineInfo {
     pub learning: bool,
     /// 1-based day of learning.
@@ -713,7 +726,7 @@ pub struct BaselineInfo {
 }
 
 /// The flagged process detail: why it was flagged, and where it came from.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Flagged {
     pub pid: u32,
     pub alive: bool,
@@ -747,7 +760,7 @@ pub struct Flagged {
     pub events: Vec<TrailRow>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ancestor {
     pub pid: u32,
     pub cmd: String,
@@ -757,7 +770,7 @@ pub struct Ancestor {
     pub this: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FlaggedConn {
     pub pid: u32,
     pub proto: String,
@@ -769,18 +782,19 @@ pub struct FlaggedConn {
     pub note: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrailRow {
     pub time: String,
     /// `exec`, `exit`, `connect`, `listen`, `write`, `ptrace`, `uid`, `intel`, `alert`.
-    pub kind: &'static str,
+    #[serde(deserialize_with = "crate::record::intern")]
+    pub kind: Label,
     pub pid: u32,
     pub detail: String,
     /// The rule that fired on it.
     pub flag: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Listener {
     pub tcp: bool,
     /// `0.0.0.0`, `127.0.0.53`, `::`.
@@ -804,7 +818,7 @@ pub struct Listener {
     pub flagged: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DnsLog {
     /// Newest first.
     pub entries: Vec<DnsEntry>,
@@ -812,7 +826,7 @@ pub struct DnsLog {
     pub recent: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DnsEntry {
     pub time: String,
     pub pid: Option<u32>,
@@ -830,14 +844,14 @@ pub struct DnsEntry {
     pub note: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Disk {
     pub devices: Vec<DiskDev>,
     /// Block-latency histogram; `None` without eBPF.
     pub latency: Option<Latency>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiskDev {
     pub name: String,
     pub read_bps: f64,
@@ -851,7 +865,7 @@ pub struct DiskDev {
     pub write_hist: History,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Latency {
     pub device: String,
     pub p50_us: f64,
@@ -859,13 +873,13 @@ pub struct Latency {
     pub buckets: Vec<Bucket>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Bucket {
     pub label: String,
     pub count: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Procs {
     pub list: Vec<Proc>,
     /// Whether the READ/s, WRITE/s, RX/s, TX/s and GPU columns have data.
@@ -874,7 +888,7 @@ pub struct Procs {
     pub has_gpu: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
@@ -908,7 +922,7 @@ pub struct Proc {
     pub flagged: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
     Low,
     #[default]
@@ -926,7 +940,7 @@ impl Severity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlertSource {
     #[default]
     Local,
@@ -946,7 +960,7 @@ impl AlertSource {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Alert {
     pub time: String,
     /// When it was raised, Unix seconds.
@@ -961,14 +975,20 @@ pub struct Alert {
     pub source: AlertSource,
     pub reason: String,
     pub allowlisted: bool,
+    /// The process's parents, root first, as (pid, name): `tmux`, `zsh`,
+    /// `claude`, `bash`. Empty when it has none to show.
+    pub parents: Vec<(u32, String)>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Alerts {
     pub list: Vec<Alert>,
     pub sources: Sources,
     /// Detection rules in force; the header shows `rules N active`.
     pub rules: usize,
+    /// Alerts raised since kEye started, not allowlisted, by severity:
+    /// low, medium, high. `list` keeps only the newest.
+    pub raised: [u64; 3],
 }
 
 impl Alerts {
@@ -977,7 +997,7 @@ impl Alerts {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Health {
     Ok,
     /// Not set or not active: shown with a dash, not as a problem.
@@ -990,7 +1010,7 @@ pub enum Health {
 }
 
 /// The "SOURCES" block under the alerts.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Sources {
     /// `~/.config/keye/keye.toml` or `no keye.toml`.
     pub config: String,
@@ -1002,11 +1022,12 @@ pub struct Sources {
     pub hint: Option<String>,
     /// Every Falco rule read, running ones first: the doctor screen's
     /// rule list (D, then f). Shared: built once per load, not per tick.
+    #[serde(skip)]
     pub falco_rules: std::sync::Arc<Vec<FalcoRule>>,
 }
 
 /// A Falco rule as the rule list shows it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FalcoRule {
     pub name: String,
     pub severity: Severity,
@@ -1017,10 +1038,11 @@ pub struct FalcoRule {
     pub skipped: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SourceRow {
     /// `falco`, `local`, `ip-feed`, `geoip`, `hash`.
-    pub name: &'static str,
+    #[serde(deserialize_with = "crate::record::intern")]
+    pub name: Label,
     pub health: Health,
     /// A path, or text such as "not set, skipped".
     pub detail: String,
@@ -1032,7 +1054,7 @@ pub struct SourceRow {
     pub note: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ShortLived {
     /// False without eBPF: /proc cannot see processes that live less than a
     /// refresh interval.
@@ -1044,7 +1066,7 @@ pub struct ShortLived {
     pub events: Vec<ShortEvent>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExitStatus {
     Code(i32),
     Signal(i32),
@@ -1107,7 +1129,7 @@ impl Default for ExitStatus {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ShortEvent {
     pub time: String,
     pub pid: u32,
@@ -1117,7 +1139,7 @@ pub struct ShortEvent {
 }
 
 /// Everything the process detail screen shows about one process.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProcDetail {
     pub pid: u32,
     /// False once it has exited; the rest is what was last seen.
@@ -1183,16 +1205,17 @@ pub struct ProcDetail {
     pub thread_list: Option<Vec<ThreadRow>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProcGpu {
     /// 3D, comp, copy, enc, dec: the share of each engine it used.
+    #[serde(deserialize_with = "crate::record::intern_engines")]
     pub engines: Vec<(&'static str, Option<f32>, History)>,
     pub vram: Option<u64>,
     /// Engine time since it opened the GPU.
     pub busy_secs: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChildRow {
     pub pid: u32,
     pub cpu: f32,
@@ -1202,7 +1225,7 @@ pub struct ChildRow {
     pub prefix: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadRow {
     pub tid: u32,
     pub name: String,
@@ -1211,7 +1234,7 @@ pub struct ThreadRow {
 }
 
 /// A child of the detail's process that exited.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChildExit {
     pub time: String,
     pub pid: u32,
@@ -1221,7 +1244,7 @@ pub struct ChildExit {
     pub exit: ExitStatus,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Probes {
     /// eBPF programs attached.
     Attached(u32),
@@ -1233,7 +1256,7 @@ pub enum Probes {
 
 /// What the doctor screen (D) reports about the system kEye runs on,
 /// gathered once at startup.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Env {
     /// `uname -r`.
     pub kernel: String,
@@ -1250,7 +1273,7 @@ pub struct Env {
     pub ebpf_built: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SelfInfo {
     pub env: Env,
     pub probes: Probes,

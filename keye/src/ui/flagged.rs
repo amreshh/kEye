@@ -42,7 +42,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, pid: u32) {
     match f {
         None => {
             let inner = panel(buf, body, t, title(t, "Flagged process", pid.to_string()), PanelKind::Normal);
-            put_row(buf, inner, 0, &line(vec![sp("reading the process…", t.fg(t.dim))]));
+            let msg = if app.is_replay() { super::NOT_RECORDED } else { "reading the process…" };
+            put_row(buf, inner, 0, &line(vec![sp(msg, t.fg(t.dim))]));
         }
         Some(f) => match app.detail_tab {
             NETWORK => match d {

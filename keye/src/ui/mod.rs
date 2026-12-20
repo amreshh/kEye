@@ -32,6 +32,11 @@ use widgets::{PanelKind, panel, put, put_row, sp};
 
 /// The release version (build.rs: `KEYE_VERSION`, else Cargo.toml's).
 pub const VERSION: &str = env!("KEYE_VERSION");
+
+/// A detail screen in a replay, for a process the recording has no
+/// details of.
+pub const NOT_RECORDED: &str =
+    "not in the recording: kEye records the details of the process selected while it records";
 /// The commit a release was built from (build.rs: `KEYE_COMMIT`); empty for
 /// local builds.
 pub const COMMIT: &str = env!("KEYE_COMMIT");
@@ -264,6 +269,15 @@ pub fn header_main(buf: &mut Buffer, area: Rect, app: &App) {
         tags.push(sp("DEMO", t.bold(t.magenta)));
         tags.push(sp("  ", Style::new()));
     }
+    if let Some((_, pos, len, epoch)) = app.replay_at() {
+        tags.push(sp("REPLAY ", t.bold(t.magenta)));
+        tags.push(sp(format!("{} · {}/{len}", fmt::datetime(epoch), pos + 1), t.fg(t.magenta)));
+        tags.push(sp("  ", Style::new()));
+    }
+    if app.recording().is_some() {
+        tags.push(sp("● REC", t.bold(t.red)));
+        tags.push(sp("  ", Style::new()));
+    }
     if app.paused {
         tags.push(sp("PAUSED", t.bold(t.yellow)));
         tags.push(sp("  ", Style::new()));
@@ -439,6 +453,11 @@ fn help(buf: &mut Buffer, area: Rect, app: &App) {
     };
     let (mode, ebpf) = if app.is_demo() {
         ("demo: made-up data from the mockup".to_string(), None)
+    } else if let Some((file, _, len, _)) = app.replay_at() {
+        (
+            format!("replay of {file}, {len} samples"),
+            Some("[ ] a sample back or on · { } a minute · p pauses · nothing acts on the processes".into()),
+        )
     } else {
         match &app.snap.keye.probes {
             Probes::Attached(n) => {
@@ -513,6 +532,8 @@ pub mod testing {
             interval: std::time::Duration::from_secs(1),
             no_ebpf: true,
             config_path: Some("/nonexistent/keye.toml".into()),
+            record: None,
+            replay: None,
         };
         App::new(opts, ColorDepth::TrueColor)
     }

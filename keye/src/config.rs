@@ -309,6 +309,41 @@ impl Default for Agents {
 pub struct Export {
     pub jsonl: Option<String>,
     pub syslog: bool,
+    /// Desktop notifications for alerts this severe and worse.
+    pub notify: Notify,
+}
+
+/// Which alerts make a desktop notification (`[export] notify`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    #[default]
+    Off,
+    High,
+    Medium,
+    Low,
+}
+
+impl Notify {
+    pub fn wants(self, s: crate::state::Severity) -> bool {
+        use crate::state::Severity;
+        let least = match self {
+            Notify::Off => return false,
+            Notify::High => Severity::High,
+            Notify::Medium => Severity::Med,
+            Notify::Low => Severity::Low,
+        };
+        s >= least
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Notify::Off => "off",
+            Notify::High => "high",
+            Notify::Medium => "medium",
+            Notify::Low => "low",
+        }
+    }
 }
 
 /// What happened when the config file was read.
@@ -612,6 +647,7 @@ allowed_hosts = ["github.com", "crates.io", "*.npmjs.org"]
 [export]                      # observe-only: kEye never blocks or kills
 jsonl = "/var/log/keye/alerts.jsonl"
 syslog = false
+notify = "high"
 
 [detection.allowlist]
 exe = ["/usr/sbin/bpftool"]
@@ -628,6 +664,11 @@ exe = ["/usr/sbin/bpftool"]
         assert_eq!(c.detection.allowlist.exe, ["/usr/sbin/bpftool"]);
         assert_eq!(c.export.jsonl.as_deref(), Some("/var/log/keye/alerts.jsonl"));
         assert!(!c.export.syslog);
+        assert_eq!(c.export.notify, Notify::High);
+        assert!(Notify::High.wants(crate::state::Severity::High));
+        assert!(!Notify::High.wants(crate::state::Severity::Med));
+        assert!(Notify::Medium.wants(crate::state::Severity::High));
+        assert!(!Notify::Off.wants(crate::state::Severity::High));
     }
 
     #[test]

@@ -145,6 +145,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             crumbs.push(sp(format!("✗ {e}"), t.fg(t.red)));
         }
     }
+    match &sec.export.notify {
+        None => {}
+        Some((level, Ok(_))) => {
+            crumbs.push(sp(format!("  notify {level} "), dim));
+            crumbs.push(sp("✓", t.fg(t.green)));
+        }
+        Some((level, Err(e))) => {
+            crumbs.push(sp(format!("  notify {level} "), dim));
+            crumbs.push(sp(format!("✗ {e}"), t.fg(t.red)));
+        }
+    }
     let right = match &sec.baseline {
         Some(b) if b.learning => vec![sp(format!("baseline learning, day {} of {}", b.day, b.days), t.fg(t.yellow))],
         Some(_) => vec![sp("baseline active", t.fg(t.green))],
