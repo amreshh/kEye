@@ -350,10 +350,11 @@ fn selected(buf: &mut Buffer, area: Rect, app: &App, g: &Group) {
     let sw = if gh > 1 { w.saturating_sub(5) } else { w.saturating_sub(5 + 2 + 40).max(10) }.min(GROUP_HISTORY);
     let tail = |n: usize| g.history.iter().skip(g.history.len().saturating_sub(n));
     // CPU and disk scaled to the group's own peak, so a quiet one still
-    // shows its shape; memory to the machine's, so a flat line looks flat.
+    // shows its shape; memory to half again its peak, so a steady group
+    // is a flat band two thirds up, and a change shows.
     let cpu_max = tail(sw).map(|h| h.0).fold(5.0f32, f32::max);
     let cpu_peak = tail(sw).map(|h| h.0).fold(g.cpu, f32::max);
-    let ram = (app.snap.mem.total.max(1)) as f32;
+    let ram = tail(sw).map(|h| h.1).fold(g.rss, u64::max).max(1) as f32 * 1.5;
     let io_max = tail(sw).map(|h| h.2).fold(1.0, f64::max) as f32;
     let io_now = g.read_bps.unwrap_or(0.0) + g.write_bps.unwrap_or(0.0);
     let io_peak = tail(sw).map(|h| h.2).fold(io_now, f64::max);

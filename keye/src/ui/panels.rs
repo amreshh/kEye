@@ -162,7 +162,8 @@ pub fn memory(buf: &mut Buffer, area: Rect, app: &App, win: &Window, gpu_line: b
 
     // Used and cache over the window, stacked, on a scale rounded up.
     if chart {
-        let gw = (inner.width - MEM_GUTTER).min(HISTORY as u16);
+        // The whole width, the window's samples stretched over it.
+        let gw = inner.width - MEM_GUTTER;
         // Its own legend, at the graph's right edge: the bars' is three
         // rows up.
         let legend = [("█", "used", t.magenta), ("█", "cache", t.magenta_dim)];
@@ -976,11 +977,14 @@ pub fn alerts(buf: &mut Buffer, area: Rect, app: &App) {
             crate::state::Severity::High => t.fg(t.red),
             _ => t.fg(t.yellow),
         };
+        let name = fmt::fit(&a.name, 16).trim_end().to_string();
+        let used = fmt::width(&format!("{} {:<4} {} {name}  {}", a.time, a.severity.label(), a.pid, a.rule));
         let head = line(vec![
             sp(a.time.clone(), dim),
             sp(format!(" {:<4}", a.severity.label()), sev),
             sp(format!(" {} ", a.pid), Style::new()),
-            sp(fmt::fit(&a.name, 16).trim_end().to_string(), Style::new()),
+            sp(super::alerts::lineage(a, w.saturating_sub(used)), dim),
+            sp(name, Style::new()),
             sp(format!("  {}", a.rule), dim),
         ]);
         put_row(buf, inner, 2 * i as u16, &head);

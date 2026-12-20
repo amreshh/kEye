@@ -145,6 +145,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
             crumbs.push(sp(format!("✗ {e}"), t.fg(t.red)));
         }
     }
+    match &sec.export.notify {
+        None => {}
+        Some((level, Ok(_))) => {
+            crumbs.push(sp(format!("  notify {level} "), dim));
+            crumbs.push(sp("✓", t.fg(t.green)));
+        }
+        Some((level, Err(e))) => {
+            crumbs.push(sp(format!("  notify {level} "), dim));
+            crumbs.push(sp(format!("✗ {e}"), t.fg(t.red)));
+        }
+    }
     let right = match &sec.baseline {
         Some(b) if b.learning => vec![sp(format!("baseline learning, day {} of {}", b.day, b.days), t.fg(t.yellow))],
         Some(_) => vec![sp("baseline active", t.fg(t.green))],
@@ -501,8 +512,15 @@ fn listening(app: &App, width: usize) -> Table<'static> {
             cell(l.ctr.as_deref().unwrap_or("-"), cw, false),
             cell(&l.age_secs.map_or("-".into(), fmt::age), 5, false),
         );
+        // The other ports, listed when they fit, else how many.
         let more: Vec<String> = ports[1..].iter().map(u16::to_string).collect();
-        let text = if more.is_empty() { text } else { format!("{text} +{} {}", more.len(), more.join(" ")) };
+        let text = match more.len() {
+            0 => text,
+            n => {
+                let list = format!("{text} +{n} {}", more.join(" "));
+                if fmt::width(&list) + 6 <= width { list } else { format!("{text} +{n} more") }
+            }
+        };
         if !keep(app, &text, l.ctr.as_deref()) {
             continue;
         }
@@ -796,6 +814,10 @@ mod tests {
         assert!(text[0].contains(" 5671 ") && text[0].contains("+2 6789 8080"), "{text:#?}");
         // The container label is whole.
         assert!(text[0].contains("sb:systemd"), "{text:#?}");
+        // Narrow: how many, not a list cut in the middle.
+        let narrow = listening(&app, 64);
+        let first: String = narrow.rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(first.ends_with("+2 more"), "{first}");
     }
 
     #[test]

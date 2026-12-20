@@ -19,6 +19,8 @@ libc.workspace = true
 ratatui.workspace = true
 aya.workspace = true
 nvml-wrapper = { workspace = true, optional = true }
+postcard.workspace = true
+miniz_oxide.workspace = true
 serde.workspace = true
 toml.workspace = true
 unicode-width.workspace = true

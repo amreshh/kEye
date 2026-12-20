@@ -202,8 +202,15 @@ impl SortKey {
 
 /// Where the numbers come from.
 pub enum Source {
-    Demo { tick: u64 },
+    Demo {
+        tick: u64,
+    },
     Live(Box<sys::Collector>),
+    /// A recording, frame by frame (`--replay`).
+    Replay {
+        player: Box<crate::record::Player>,
+        started: bool,
+    },
 }
 
 pub struct Options {
@@ -211,6 +218,10 @@ pub struct Options {
     pub interval: Duration,
     pub no_ebpf: bool,
     pub config_path: Option<PathBuf>,
+    /// Keeps every sample in a file (`--record`).
+    pub record: Option<crate::record::Recorder>,
+    /// Plays a recording instead of sampling (`--replay`).
+    pub replay: Option<crate::record::Player>,
 }
 
 /// The theme picker (`T`): the highlighted row, previewed, and the theme
@@ -303,13 +314,20 @@ pub struct App {
     pub help: bool,
     message: Option<(String, Instant)>,
     pub interval: Duration,
+    /// Where samples are recorded (`--record`).
+    recorder: Option<crate::record::Recorder>,
+    record_error_said: bool,
     pub quit: bool,
 }
 
 impl App {
     pub fn new(opts: Options, depth: ColorDepth) -> Self {
         let config = config::load(opts.config_path.as_deref());
-        let source = if opts.demo {
+        let mut interval = opts.interval;
+        let source = if let Some(player) = opts.replay {
+            interval = player.interval();
+            Source::Replay { player: Box::new(player), started: false }
+        } else if opts.demo {
             Source::Demo { tick: 0 }
         } else {
             Source::Live(Box::new(sys::Collector::new(opts.interval, opts.no_ebpf)))
@@ -367,7 +385,9 @@ impl App {
             cursor: None,
             help: false,
             message: None,
-            interval: opts.interval,
+            interval,
+            recorder: opts.record,
+            record_error_said: false,
             quit: false,
         };
         app.cpu_view = app.config.cfg.ui.cpu_view;
@@ -399,6 +419,67 @@ impl App {
 
     pub fn is_demo(&self) -> bool {
         matches!(self.source, Source::Demo { .. })
+    }
+
+    pub fn is_replay(&self) -> bool {
+        matches!(self.source, Source::Replay { .. })
+    }
+
+    /// Why nothing here can be acted on: made-up or recorded processes.
+    fn not_live(&self) -> Option<&'static str> {
+        match self.source {
+            Source::Demo { .. } => Some("demo"),
+            Source::Replay { .. } => Some("replay"),
+            Source::Live(_) => None,
+        }
+    }
+
+    /// The recording being played: its file, where it is (frame, count)
+    /// and that frame's time.
+    pub fn replay_at(&self) -> Option<(&str, usize, usize, i64)> {
+        match &self.source {
+            Source::Replay { player, .. } => {
+                Some((player.shown.as_str(), player.pos, player.len(), player.epoch(player.pos)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Where samples are recorded, while they are.
+    pub fn recording(&self) -> Option<&str> {
+        self.recorder.as_ref().filter(|r| r.error.is_none()).map(|r| r.shown.as_str())
+    }
+
+    /// Why recording stopped, once.
+    pub fn take_record_error(&mut self) -> Option<String> {
+        if self.record_error_said {
+            return None;
+        }
+        let e = self.recorder.as_ref()?.error.clone()?;
+        self.record_error_said = true;
+        Some(e)
+    }
+
+    /// A first line for reports saved while replaying.
+    fn replay_note(&self) -> Option<String> {
+        let (file, _, _, epoch) = self.replay_at()?;
+        Some(format!("REPLAY: from the recording {file}, as it was at {}.\n\n", fmt::datetime(epoch)))
+    }
+
+    /// Moves the replay: `frames` on or back, or `secs` by time.
+    fn replay_seek(&mut self, frames: i64, secs: i64) {
+        let Source::Replay { player, started: true } = &mut self.source else { return };
+        let target = if secs != 0 {
+            player.by_time(secs)
+        } else {
+            (player.pos as i64 + frames).clamp(0, player.len() as i64 - 1) as usize
+        };
+        if let Err(e) = player.seek(target, &mut self.snap, false) {
+            self.flash(format!("replay: {e}"));
+            return;
+        }
+        self.cursor = None;
+        self.rebuild_view();
     }
 
     pub fn screen(&self) -> Screen {
@@ -450,6 +531,29 @@ impl App {
                 c.watch(watch, open, threads, flagged);
                 c.sample(&mut self.snap);
                 self.snap.clock = clock;
+            }
+            Source::Replay { player, started } => {
+                let (target, fresh) = if *started { (player.pos + 1, false) } else { (0, true) };
+                if !fresh && target >= player.len() {
+                    self.paused = true;
+                    self.flash("end of the recording: [ { step back");
+                    return;
+                }
+                if let Err(e) = player.seek(target, &mut self.snap, fresh) {
+                    self.paused = true;
+                    self.flash(format!("replay: {e}"));
+                    return;
+                }
+                *started = true;
+            }
+        }
+        if let Some(r) = &mut self.recorder {
+            r.write(&self.snap, fmt::now_epoch());
+            if let Some(e) = r.error.clone()
+                && !self.record_error_said
+            {
+                self.record_error_said = true;
+                self.flash(format!("recording stopped: {e}"));
             }
         }
         if self.snap.procs.list.iter().any(|p| p.gpu.is_some_and(|g| g >= 0.5)) {
@@ -568,8 +672,8 @@ impl App {
             self.detail_scroll = [0; 2];
             self.child_sel = 0;
             self.detail_threads = false;
-            // Read it now, not at the next tick.
-            if self.snap.detail.as_ref().is_none_or(|d| d.pid != pid) && !self.paused {
+            // Read it now, not at the next tick; a recording has what it has.
+            if self.snap.detail.as_ref().is_none_or(|d| d.pid != pid) && !self.paused && !self.is_replay() {
                 self.refresh();
             }
         }
@@ -617,6 +721,15 @@ impl App {
             }
             KeyCode::Char('R') => {
                 self.reload();
+                return;
+            }
+            KeyCode::Char(c @ ('[' | ']' | '{' | '}')) if self.is_replay() => {
+                match c {
+                    '[' => self.replay_seek(-1, 0),
+                    ']' => self.replay_seek(1, 0),
+                    '{' => self.replay_seek(0, -60),
+                    _ => self.replay_seek(0, 60),
+                }
                 return;
             }
             KeyCode::Char('T') => {
@@ -937,6 +1050,7 @@ impl App {
         if let Confirm::ResetBaseline { days, .. } = c {
             match key.code {
                 KeyCode::Char('y') if self.is_demo() => self.flash("demo: the baseline would start again"),
+                KeyCode::Char('y') if self.is_replay() => self.flash("replay: the baseline is the live kEye's"),
                 KeyCode::Char('y') => {
                     if let Source::Live(col) = &mut self.source {
                         col.reset_baseline();
@@ -958,8 +1072,9 @@ impl App {
                 | (Confirm::Stop { .. }, KeyCode::Char('y'))
                 | (Confirm::Renice { .. }, KeyCode::Enter)
         );
-        if acts && self.is_demo() {
-            self.flash("demo: made-up processes, nothing was sent");
+        if acts && let Some(why) = self.not_live() {
+            let what = if why == "demo" { "made-up" } else { "recorded" };
+            self.flash(format!("{why}: {what} processes, nothing was sent"));
             return;
         }
         match (c, key.code) {
@@ -1068,8 +1183,8 @@ impl App {
 
     /// Adds `entry` to keye.toml and reloads it.
     fn allowlist(&mut self, entry: &crate::detect::allow::Entry) {
-        if self.is_demo() {
-            self.flash(format!("demo: would allowlist {}", entry.describe()));
+        if let Some(why) = self.not_live() {
+            self.flash(format!("{why}: would allowlist {}", entry.describe()));
             return;
         }
         let Some(path) = self.config.path.clone().or_else(config::default_path) else {
@@ -1090,7 +1205,7 @@ impl App {
         if let Some(f) = self.snap.flagged.as_ref().filter(|f| f.pid == pid) {
             return f.exe.clone();
         }
-        if self.is_demo() {
+        if self.not_live().is_some() {
             return None;
         }
         std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
@@ -1107,6 +1222,9 @@ impl App {
         let mut text = crate::ui::flagged::report(f, d, &host);
         if self.is_demo() {
             text.insert_str(0, "DEMO DATA: made up for kEye's demo mode, not from this machine.\n\n");
+        }
+        if let Some(note) = self.replay_note() {
+            text.insert_str(0, &note);
         }
         let stamp = crate::fmt::stamp(crate::fmt::now_epoch());
         let name = format!("keye-{pid}-{}-{stamp}.txt", crate::reports::file_part(&f.comm));
@@ -1177,6 +1295,9 @@ impl App {
         let mut text = String::new();
         if self.is_demo() {
             text.push_str("DEMO DATA: made up by keye --demo, not this machine.\n\n");
+        }
+        if let Some(note) = self.replay_note() {
+            text.push_str(&note);
         }
         text.push_str(&crate::ui::security::report(self));
         let name = format!("keye-security-{}.txt", fmt::stamp(fmt::now_epoch()));
@@ -1435,7 +1556,10 @@ impl App {
                 }
             }
             KeyCode::Char('e') => match crate::ui::agents::session_log(self) {
-                Some((name, text)) => {
+                Some((name, mut text)) => {
+                    if let Some(note) = self.replay_note() {
+                        text.insert_str(0, &note);
+                    }
                     let msg = match crate::reports::save(&name, &text) {
                         Ok(p) => format!("saved {}", crate::config::tilde(&p)),
                         Err(e) => format!("export failed: {e}"),
@@ -1502,7 +1626,7 @@ impl App {
     }
 
     /// `R`: re-reads keye.toml and the files it points to.
-    fn reload(&mut self) {
+    pub fn reload(&mut self) {
         let view_before = self.config.cfg.ui.cpu_view;
         let theme_before = self.config.cfg.ui.theme;
         self.config = config::load(self.config_path.as_deref());
@@ -1609,8 +1733,69 @@ mod tests {
             interval: Duration::from_secs(1),
             no_ebpf: true,
             config_path: Some(PathBuf::from("/nonexistent/keye.toml")),
+            record: None,
+            replay: None,
         };
         App::new(opts, ColorDepth::TrueColor)
+    }
+
+    /// An app playing `frames` demo samples from a recording.
+    fn replay_app(name: &str, frames: u64) -> App {
+        let dir = std::env::temp_dir().join(format!("keye-app-replay-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.keye");
+        let mut r = crate::record::Recorder::create(&path, Duration::from_secs(2), "box").unwrap();
+        for i in 0..frames {
+            r.write(&crate::demo::snapshot(i, format!("14:00:{:02}", i * 2 % 60)), 1_800_000_000 + 2 * i as i64);
+        }
+        let opts = Options {
+            demo: false,
+            interval: Duration::from_secs(1),
+            no_ebpf: true,
+            config_path: Some(PathBuf::from("/nonexistent/keye.toml")),
+            record: None,
+            replay: Some(crate::record::Player::open(&path).unwrap()),
+        };
+        App::new(opts, ColorDepth::TrueColor)
+    }
+
+    #[test]
+    fn a_replay_plays_steps_and_stops_at_the_end() {
+        let mut app = replay_app("play", 5);
+        // The recording's pace, and its first sample.
+        assert_eq!(app.interval, Duration::from_secs(2));
+        assert_eq!(app.replay_at().map(|r| (r.1, r.2)), Some((0, 5)));
+        assert_eq!(app.snap.clock, "14:00:00");
+        app.tick();
+        app.tick();
+        assert_eq!(app.replay_at().unwrap().1, 2);
+        assert_eq!(app.snap.cpu.history.len(), 3);
+        app.on_key(key(KeyCode::Char('[')));
+        assert_eq!((app.replay_at().unwrap().1, app.snap.clock.as_str()), (1, "14:00:02"));
+        app.on_key(key(KeyCode::Char('}')));
+        assert_eq!(app.replay_at().unwrap().1, 4);
+        app.tick();
+        assert!(app.paused, "the end pauses");
+        assert!(app.message().unwrap().starts_with("end of the recording"));
+        app.on_key(key(KeyCode::Char('{')));
+        assert_eq!(app.replay_at().unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_replay_acts_on_nothing() {
+        let mut app = replay_app("acts", 2);
+        let pid = app.snap.procs.list[0].pid;
+        app.sel_pid = Some(pid);
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('k')));
+        assert!(app.confirm.is_some());
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.message(), Some("replay: recorded processes, nothing was sent"));
+        app.on_key(key(KeyCode::Esc));
+        let out = crate::ui::testing::screen(&mut app, 200, 40);
+        let when = fmt::datetime(1_800_000_000);
+        assert!(out.contains(&format!("REPLAY {when} · 1/2")), "{out}");
     }
 
     #[test]

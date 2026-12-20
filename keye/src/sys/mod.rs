@@ -43,9 +43,9 @@ pub struct Collector {
     uptime: Option<ProcFile>,
     swap_prev: Option<(u64, Instant)>,
     primed: bool,
-    /// Samples with rates so far: kEye's own start-up (loading the eBPF
+    /// When the collector started: kEye's own start-up (loading the eBPF
     /// programs and the lists) is not news in the hot strip.
-    rate_samples: u32,
+    started: std::time::Instant,
     bpf: Bpf,
     env: Env,
     listen: listen::ListenTracker,
@@ -95,7 +95,7 @@ impl Collector {
             uptime: ProcFile::try_open("/proc/uptime"),
             swap_prev: None,
             primed: false,
-            rate_samples: 0,
+            started: std::time::Instant::now(),
             bpf: Bpf::start(no_ebpf),
             env: environment(),
             listen: listen::ListenTracker::new(),
@@ -275,8 +275,7 @@ impl Collector {
         if rates {
             // The busiest CPU, when it stands out, and who kept it busy;
             // not kEye itself in its first seconds.
-            self.rate_samples = self.rate_samples.saturating_add(1);
-            let starting = self.rate_samples <= 3;
+            let starting = self.started.elapsed() < std::time::Duration::from_secs(30);
             let me = std::process::id();
             let hot = crate::state::Hot::of(&snap.cpu.cores, snap.cpu.total)
                 .map(|(cpu, pct)| {

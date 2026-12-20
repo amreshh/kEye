@@ -71,7 +71,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, pid: u32) {
     match d {
         None => {
             let inner = panel(buf, body, t, title(t, "Process", format!("{pid}")), PanelKind::Normal);
-            let msg = "reading the process…";
+            let msg = if app.is_replay() { super::NOT_RECORDED } else { "reading the process…" };
             put_row(buf, inner, 0, &line(vec![sp(msg, t.fg(t.dim))]));
         }
         Some(d) => match app.detail_tab {

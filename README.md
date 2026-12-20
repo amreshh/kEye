@@ -35,6 +35,7 @@
 - [Features](#features)
 - [Try it](#try-it)
 - [Run it](#run-it)
+- [Record, replay and run headless](#record-replay-and-run-headless)
 - [Settings](#settings)
 - [Keys](#keys)
 - [Access and permissions](#access-and-permissions)
@@ -124,10 +125,15 @@ runs on its built-in rules.
   country seen for the first time raises an alert.
 - **Allowlist**: `a` on an alert stops it for that program, that rule, or
   that rule for that program, written to `keye.toml`.
+- **Where it came from**: each alert names the process's parents, as
+  `tmux → zsh → bash → cap.sh`, on the alerts screen, in the JSONL file and
+  in notifications.
 - **Reports and export**: Enter on an alert opens the flagged process: why
   it was flagged, its tree, connections, files and events. `e` saves a
   report to `~/.local/state/keye/reports`. Alerts can also go to a JSONL
-  file and to syslog.
+  file, to syslog and to desktop notifications (`notify-send`, as the
+  desktop's user; alerts that come together are one notification, and at
+  most one goes out every 10 seconds).
 
 ### More screens
 
@@ -267,6 +273,37 @@ sudo setcap cap_bpf,cap_perfmon,cap_net_admin+ep target/release/keye
 them there (`--prefix DIR` for another place). See
 [Access and permissions](#access-and-permissions) for what each one is for.
 
+## Record, replay and run headless
+
+```sh
+sudo keye --record ~/today.keye     # the TUI, keeping every sample
+keye --replay ~/today.keye          # play it back: no privileges needed
+sudo keye --daemon --record /var/lib/keye/night.keye
+```
+
+**Recording** keeps every sample in a file: the processes, graphs,
+connections, alerts, containers, agents and security panels. A desktop
+with 150 processes takes about 13 KB a sample in /proc-only mode, near
+50 MB an hour at the default 1 s, and more with eBPF's connections and DNS
+log; `-i 5` takes a fifth. Pausing kEye pauses the recording. kEye never records over a file,
+and only its owner can read one: it holds command lines.
+
+**Replay** shows a recording on every screen as it was, at the pace it was
+recorded, with its time in the header. `[` `]` step a sample, `{` `}` a
+minute, and `p` pauses as usual. Nothing in a replay acts on processes,
+and a process's details are there only for the one selected while
+recording. A recording plays in the kEye version that made it.
+
+**`--daemon`** runs kEye without the screen: it samples and runs detection
+as the TUI does, so alerts still go to `[export]`, writes each new alert to
+stderr (the journal, as a service), and serves Prometheus metrics at
+`http://127.0.0.1:9851/metrics`: CPU (per core too), memory, swap, load,
+network and disk rates, GPU, each container and sandbox, open and total
+alerts by severity, AI agent sessions, and kEye's own cost. `--listen ADDR`
+serves them elsewhere (`off` for not at all); the endpoint has no
+authentication, so keep it on loopback or behind a firewall. SIGTERM stops
+it and SIGHUP reads keye.toml again.
+
 ## Settings
 
 | Flag | Default |
@@ -297,7 +334,7 @@ who ran sudo.
 | `[containers]` | which kinds of container and sandbox to recognize |
 | `[baseline]` | `learn_days = 3`: days of learning before first-time programs, ports and countries raise alerts; 0 turns it off |
 | `[agents]` | the AI agents to follow, the folders their projects should be in, and the hosts they may upload to |
-| `[export]` | a JSONL file for alerts, and syslog |
+| `[export]` | a JSONL file for alerts, syslog, and desktop notifications: `notify = "high"` (or `"medium"`, `"low"`) |
 
 kEye keeps its state in `~/.local/state/keye`: the baseline, the Flatpak
 apps' use of their permissions, and saved reports.
@@ -358,6 +395,9 @@ On the other screens (Esc goes back on each):
 | Containers and sandboxes | `↑↓` select · `Enter` pick a process in its tree · `p` Flatpak permissions · `f` filter the main screen to it · `s` sort |
 | Flatpak permissions | `↑↓` select · `Enter` its processes · `y` copy the override command |
 | AI agents | `↑↓` select · `Enter` its process tree · `/` filter the timeline · `PgUp PgDn` scroll it · `a` allowlist · `e` export the session |
+
+In a replay, on every screen: `[` `]` a sample back or on, `{` `}` a
+minute.
 
 Every graph shows the last 60 seconds, one column a second with the newest
 at the right (the GPU's engine lines take two seconds a column), so a spike

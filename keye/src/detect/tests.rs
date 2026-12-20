@@ -290,6 +290,21 @@ fn the_flagged_detail_brings_the_story_together() {
 }
 
 #[test]
+fn alerts_carry_their_parents_root_first() {
+    let mut e = engine();
+    let mut s = snap();
+    s.procs.list.push(proc_(9123, 9140, 33, "kw", "[kworker/u8:2]"));
+    let ev = exec(9123, 9140, 33, "kw", "/tmp/.x/kw", &["[kworker/u8:2]"]);
+    e.update(&mut s, inputs(vec![ev]));
+    let a = s.alerts.list.iter().find(|a| a.rule == "fake-kthread").expect("the alert");
+    let names: Vec<(u32, &str)> = a.parents.iter().map(|(p, n)| (*p, n.as_str())).collect();
+    // init is left out; the nearest parent is last.
+    assert_eq!(names, [(812, "nginx"), (815, "nginx"), (9140, "sh")]);
+    let parent = s.alerts.list.iter().find(|a| a.pid == 9140).expect("the shell's alert");
+    assert_eq!(parent.parents.last().map(|p| p.0), Some(815));
+}
+
+#[test]
 fn detection_off_raises_nothing() {
     let mut e = engine();
     let mut cfg = config::Config::default();

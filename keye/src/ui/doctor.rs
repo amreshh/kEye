@@ -29,7 +29,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     let crumbs = vec![sp(" › ", t.fg(t.dim)), sp("Doctor", t.bold(t.fg))];
     super::header_sub(buf, header, app, crumbs, vec![sp("what kEye can see here", t.fg(t.dim))]);
     // Even: the sources' lines (paths, rule counts) are the long ones.
-    let cols = if body.width >= 120 { grid(body, &[1, 1], 1) } else { vec![body] };
+    let cols = if body.width >= 120 { grid(body, &[6, 6], 1) } else { vec![body] };
     ebpf(buf, cols[0], app);
     if let Some(&right) = cols.get(1) {
         sources(buf, right, app);
@@ -305,4 +305,22 @@ pub fn draw_falco(buf: &mut Buffer, area: Rect, app: &App) -> usize {
         put_row(buf, inner, inner.height - 1, &more);
     }
     first
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::KeyCode;
+
+    use crate::ui::testing::{demo_app, key, screen};
+
+    #[test]
+    fn wide_screens_split_the_two_panels_evenly() {
+        let mut app = demo_app();
+        app.on_key(key(KeyCode::Char('D')));
+        let out = screen(&mut app, 172, 40);
+        let row = out.lines().find(|l| l.contains("Detection sources")).expect("the sources panel");
+        // Its title starts near the middle, not after a sliver of a panel.
+        let at = row.chars().position(|c| c == 'D').unwrap();
+        assert!((80..95).contains(&at), "{at}: {out}");
+    }
 }

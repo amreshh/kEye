@@ -570,9 +570,11 @@ impl FlowTracker {
 
     /// The connections, the per-protocol totals and the DNS log, into the
     /// snapshot. Also forgets what is long gone.
-    /// Looks up [`API_HOSTS`] on a thread every 10 minutes, through the
-    /// system's resolver, and takes the answers when they arrive.
-    fn lookup_apis(&mut self, now: Instant) {
+    /// Looks up [`API_HOSTS`] on a thread every 10 minutes while an AI
+    /// agent is followed (`agents`), through the system's resolver, and
+    /// takes the answers when they arrive. Without one, nothing needs the
+    /// names, and the DNS log is not filled with kEye's own questions.
+    fn lookup_apis(&mut self, now: Instant, agents: bool) {
         if let Some(rx) = &self.api_lookup
             && let Ok(names) = rx.try_recv()
         {
@@ -581,6 +583,7 @@ impl FlowTracker {
         }
         // Tests set `api_names` themselves: they never touch the network.
         if cfg!(test)
+            || !agents
             || self.api_lookup.is_some()
             || self.api_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(600))
         {
@@ -603,7 +606,8 @@ impl FlowTracker {
     }
 
     pub fn fill(&mut self, snap: &mut Snapshot, now: Instant) {
-        self.lookup_apis(now);
+        // The sessions are last sample's: the snapshot is updated in place.
+        self.lookup_apis(now, !snap.agents.sessions.is_empty());
         let procs: HashMap<u32, &str> = snap.procs.list.iter().map(|p| (p.pid, p.comm.as_str())).collect();
         let mut by_proto: HashMap<&'static str, f64> = HashMap::new();
         let mut conns = Vec::new();

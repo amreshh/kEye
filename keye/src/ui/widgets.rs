@@ -256,6 +256,7 @@ pub fn stacked_area_chart(buf: &mut Buffer, area: Rect, lower: &[f32], upper: &[
 /// them. Edges sit on the same grid lines in every row, so a 5+3 row lines
 /// up with an 8+4 row.
 pub fn grid(area: Rect, spans: &[u16], gap: u16) -> Vec<Rect> {
+    debug_assert_eq!(spans.iter().sum::<u16>(), 12, "grid spans are twelfths: {spans:?}");
     let total = area.width as u32 + gap as u32;
     let line = |k: u32| area.x as u32 + k * total / 12;
     let mut out = Vec::with_capacity(spans.len());

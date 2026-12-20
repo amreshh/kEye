@@ -68,6 +68,56 @@ impl History {
     }
 }
 
+// In a recording (`--record`), a history is only its newest sample: each
+// frame adds one, and the player grows the rest back (see `record::walk`).
+impl serde::Serialize for History {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.buf.back().serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for History {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(History::from_samples(Option::<f32>::deserialize(d)?))
+    }
+}
+
+impl<T: serde::Serialize> serde::Serialize for Ring<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.buf.back().serialize(s)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Ring<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Option::<T>::deserialize(d)?.into_iter().collect())
+    }
+}
+
+impl History {
+    /// The newest sample, if any.
+    pub fn newest(&self) -> Option<f32> {
+        self.buf.back().copied()
+    }
+
+    /// Drops the newest `n` samples.
+    pub fn drop_newest(&mut self, n: usize) {
+        let keep = self.buf.len().saturating_sub(n);
+        self.buf.truncate(keep);
+    }
+}
+
+impl<T: Clone> Ring<T> {
+    pub fn newest(&self) -> Option<&T> {
+        self.buf.back()
+    }
+
+    pub fn drop_newest(&mut self, n: usize) {
+        let keep = self.buf.len().saturating_sub(n);
+        self.buf.truncate(keep);
+    }
+}
+
 /// A ring of anything, oldest first, as long as the [`History`] rings, so
 /// its samples line up with theirs.
 #[derive(Clone, Debug)]

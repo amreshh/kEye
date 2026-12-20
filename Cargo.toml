@@ -20,6 +20,9 @@ libc = "0.2"
 ratatui = "0.30"
 aya = "0.16"
 nvml-wrapper = "0.13"
+# Recordings (--record, --replay): a compact serde format, and deflate.
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+miniz_oxide = "0.9"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 unicode-width = "0.2"

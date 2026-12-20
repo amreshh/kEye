@@ -530,7 +530,11 @@ fn security() -> Security {
         setuid_today: 14,
         unexpected_uid: 1,
         sees_programs: true,
-        export: ExportInfo { jsonl: Some(("/var/log/keye/alerts.jsonl".into(), Ok(12))), syslog: None },
+        export: ExportInfo {
+            jsonl: Some(("/var/log/keye/alerts.jsonl".into(), Ok(12))),
+            syslog: None,
+            notify: Some(("high".into(), Ok(3))),
+        },
         sandboxes: vec!["docker 3".into(), "bwrap 4 (2 flatpak)".into()],
         isolation_alerts: 3,
         kernel: vec![
@@ -768,6 +772,7 @@ fn alerts() -> Alerts {
         source,
         reason: reason.into(),
         allowlisted,
+        parents: Vec::new(),
     };
     use AlertSource::*;
     use Severity::*;
@@ -780,6 +785,7 @@ fn alerts() -> Alerts {
         note: note.map(Into::into),
     };
     Alerts {
+        raised: [0, 2, 4],
         list: vec![
             a(
                 "14:31:52",
@@ -826,7 +832,21 @@ fn alerts() -> Alerts {
                 "Run shell untrusted",
             ),
             a("14:12:44", Med, 8410, "bpftool", None, Local, "eBPF program loaded", true, "bpf-program"),
-        ],
+        ]
+        .into_iter()
+        .map(|mut x| {
+            // The chain the flagged view shows for these.
+            let nginx = [(812, "nginx"), (815, "nginx"), (9138, "sh")];
+            let chain: &[(u32, &str)] = match x.pid {
+                9123 => &[(812, "nginx"), (815, "nginx"), (9138, "sh"), (9140, "sh")],
+                9140 => &nginx,
+                8410 => &[(2210, "sudo")],
+                _ => &[],
+            };
+            x.parents = chain.iter().map(|&(p, n)| (p, n.to_string())).collect();
+            x
+        })
+        .collect(),
         sources: Sources {
             config: "~/.config/keye/keye.toml".into(),
             config_note: "loaded".into(),
@@ -897,6 +917,7 @@ pub fn flagged(snap: &Snapshot, pid: u32) -> Option<Flagged> {
         source,
         reason: reason.into(),
         allowlisted: false,
+        parents: Vec::new(),
     };
     let ancestor = |pid, cmd: &str, exited, note: Option<&str>, this| Ancestor {
         pid,
@@ -1474,6 +1495,7 @@ fn containers(tick: u64) -> Containers {
         source: AlertSource::Local,
         reason: reason.into(),
         allowlisted: false,
+        parents: Vec::new(),
     };
     Containers {
         groups,
