@@ -484,7 +484,9 @@ fn strip_and_graph(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu
     if rows == 0 || inner.width <= GUTTER + 4 {
         return;
     }
-    let gw = (inner.width - GUTTER).min(HISTORY as u16);
+    // The whole width: the window's samples stretch over it, as the
+    // hot strip's do, so a wide panel has no empty right side.
+    let gw = inner.width - GUTTER;
     let plot = Rect { x: inner.x + GUTTER, y: inner.y + y + 1, width: gw, height: rows };
     draw_hot_strip(buf, inner, inner.y + y, plot, t, c, win);
     let w = gw as usize;
@@ -627,7 +629,7 @@ fn heatmap(buf: &mut Buffer, area: Rect, inner: Rect, t: &Theme, c: &Cpu, win: &
     let rows = (inner.height - 1) as usize;
     // Room on the left for `CCD0`.
     let gutter = GUTTER + 1;
-    let gw = (inner.width - gutter).min(HISTORY as u16);
+    let gw = inner.width - gutter;
     let w = gw as usize;
     let plot = Rect { x: inner.x + gutter, y: inner.y + 1, width: gw, height: 0 };
     // Units per half cell: siblings side by side when every core has a row.

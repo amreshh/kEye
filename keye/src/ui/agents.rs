@@ -108,7 +108,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     // Side by side when wide; below 120 columns the alerts go under the
     // timeline.
     let (left, right) = if bottom.width >= 120 || bottom.height < 16 {
-        let [l, r] = grid(bottom, &[7, 5], 1)[..] else { return };
+        // With no alerts, the timeline takes most of the width: its
+        // commands and paths are long, the empty panel says one line.
+        let share: &[u16] = if ag.alerts.is_empty() { &[9, 3] } else { &[7, 5] };
+        let [l, r] = grid(bottom, share, 1)[..] else { return };
         (l, r)
     } else {
         let alerts_h = (bottom.height * 2 / 5).max(6);
@@ -353,8 +356,14 @@ fn alerts(buf: &mut Buffer, area: Rect, app: &App) {
     let t = &app.theme;
     let dim = t.fg(t.dim);
     let ag = &app.snap.agents;
-    let ttl = vec![sp("⚠ Risk alerts", t.bold(t.red))];
-    let inner = panel(buf, area, t, ttl, PanelKind::Alert);
+    // Red only for open alerts, as the main screen's alerts panel.
+    let open = ag.alerts.iter().filter(|a| !a.allowlisted).count();
+    let (ttl, kind) = if open > 0 {
+        (vec![sp("⚠ Risk alerts", t.bold(t.red)), sp(format!(" {open} open"), dim)], PanelKind::Alert)
+    } else {
+        (vec![sp("Risk alerts", t.bold(t.accent))], PanelKind::Normal)
+    };
+    let inner = panel(buf, area, t, ttl, kind);
     let w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     for a in &ag.alerts {
