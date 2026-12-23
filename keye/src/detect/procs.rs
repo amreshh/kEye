@@ -16,7 +16,7 @@ impl Engine {
             let tick = self.tick;
             let t = self.meet(pid, Some(start));
             let first = !t.checked;
-            let (from_tmp, unanswered) = (t.from_tmp, t.unanswered);
+            let from_tmp = t.from_tmp;
             t.checked = true;
             if first || (sweep_exe && t.exe_tick + 10 <= tick) {
                 t.exe =
@@ -86,14 +86,10 @@ impl Engine {
                             format!("runs from memory ({path}), with no file on disk"),
                         );
                     }
-                } else if deleted && !unanswered && !rules::in_system(path) {
+                } else if deleted && !rules::in_system(path) {
                     // Replaced files exist again (an upgrade or a rebuild).
-                    let there = crate::lookup::exists(path);
-                    if there.is_none() {
-                        // Once is enough to wait for its filesystem.
-                        self.meet(pid, Some(start)).unanswered = true;
-                    }
-                    if there == Some(false) {
+                    // Where that is not known yet, a later refresh finds out.
+                    if self.meet(pid, Some(start)).replaced.exists(path) == Some(false) {
                         self.raise(
                             inp.now_epoch,
                             pid,

@@ -519,7 +519,10 @@ kEye follows the link itself when it reads the event, among the files the
 process sees. One that is gone by then is missed, and so is one that goes
 through `/proc` or `/dev/fd`, which mean something else to each process. kEye
 waits only briefly for a disk or a network here, so it also misses one on a
-mount that doesn't answer.
+mount that doesn't answer. Whether a running program was deleted, it learns
+once the mount does. Four lookups that hang keep it from starting others
+until one is answered, so for that long it can miss links and deleted
+programs elsewhere, too.
 
 ## Forged log lines
 

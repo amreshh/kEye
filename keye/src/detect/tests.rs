@@ -896,23 +896,64 @@ fn the_program_a_process_runs_has_to_be_the_systems() {
     assert_eq!(ran, Some(path));
 }
 
-#[test]
-fn a_program_deleted_while_it_runs() {
-    let file = std::env::temp_dir().join(format!("keye-tests-gone-{}", std::process::id()));
+/// A copy of `sleep` that runs, and its file.
+fn own_sleep(name: &str) -> (std::process::Child, std::path::PathBuf) {
+    let file = std::env::temp_dir().join(format!("keye-tests-{name}-{}", std::process::id()));
     std::fs::copy("/bin/sleep", &file).unwrap();
     // Another test's fork can have the copy open for writing still.
-    let mut child = (0..200)
-        .find_map(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            std::process::Command::new(&file).arg("30").spawn().ok()
-        })
-        .unwrap();
-    let raised = |e: &mut Engine| {
-        let mut s = snap();
-        s.procs.list.push(proc_(child.id(), 1, 1000, "sleep", "sleep 30"));
-        e.update(&mut s, inputs(Vec::new()));
-        s.alerts.list.iter().filter(|a| a.rule == "deleted-exe").count()
-    };
+    let child = (0..200).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::process::Command::new(&file).arg("30").spawn().ok()
+    });
+    (child.unwrap(), file)
+}
+
+/// How many deleted-exe alerts there are after a refresh with `events`.
+fn deleted(e: &mut Engine, pid: u32, events: Vec<SecEvent>) -> usize {
+    let mut s = snap();
+    s.procs.list.push(proc_(pid, 1, 1000, "sleep", "sleep 30"));
+    e.update(&mut s, inputs(events));
+    s.alerts.list.iter().filter(|a| a.rule == "deleted-exe").count()
+}
+
+#[test]
+fn a_deleted_program_is_found_out_later() {
+    use crate::lookup::{Asked, tests::ANSWERS};
+    let (mut child, file) = own_sleep("later");
+    let pid = child.id();
+    std::fs::remove_file(&file).unwrap();
+    let say = |a: Vec<Asked<bool>>| ANSWERS.set(a.into());
+    let unused = || ANSWERS.take().len();
+    // Others had used up the time: asked again at the next refresh.
+    let mut e = engine();
+    say(vec![Asked::Not, Asked::Not, Asked::Known(false)]);
+    let counts: Vec<_> = (0..5).map(|_| deleted(&mut e, pid, Vec::new())).collect();
+    assert_eq!(counts, [0, 0, 1, 1, 1]);
+    // No answer yet: not asked again, and the late answer counts.
+    let mut e = engine();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    say(vec![Asked::Waiting(rx), Asked::Known(false)]);
+    let counts: Vec<_> = (0..5).map(|_| deleted(&mut e, pid, Vec::new())).collect();
+    assert_eq!((counts, unused()), (vec![0; 5], 1));
+    tx.send(false).unwrap();
+    assert_eq!(deleted(&mut e, pid, Vec::new()), 1);
+    // The answer about one program says nothing of the next.
+    let mut e = engine();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    say(vec![Asked::Waiting(rx), Asked::Known(true)]);
+    assert_eq!(deleted(&mut e, pid, Vec::new()), 0);
+    let path = file.display().to_string();
+    let next = exec(pid, 1, 1000, "sleep", &path, &["sleep", "30"]);
+    let _ = tx.send(false);
+    assert_eq!((deleted(&mut e, pid, vec![next]), unused()), (0, 0));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_program_deleted_while_it_runs() {
+    let (mut child, file) = own_sleep("gone");
+    let raised = |e: &mut Engine| deleted(e, child.id(), Vec::new());
     assert_eq!(raised(&mut engine()), 0, "still there");
     let old = file.with_extension("old");
     std::fs::rename(&file, &old).unwrap();

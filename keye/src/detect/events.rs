@@ -21,6 +21,7 @@ impl Engine {
                 let track = self.meet(pid, ticks(start_ns));
                 // What /proc said of it was the program before this one.
                 (track.exe, track.argv0, track.checked) = (None, None, false);
+                track.replaced = Default::default();
                 let cmd = fmt::sanitize(cut(&argv.join(" "), MAX_CMD));
                 let cmd = if cmd.is_empty() { comm.clone() } else { cmd };
                 let parent = self.name_of(ppid, snap, idx).unwrap_or_else(|| ppid.to_string());

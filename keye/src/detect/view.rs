@@ -133,7 +133,8 @@ impl Engine {
             }
         }
         findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(b.epoch.cmp(&a.epoch)));
-        let track = self.procs.get(&pid).cloned().unwrap_or_default();
+        let unknown = Track::default();
+        let track = self.procs.get(&pid).unwrap_or(&unknown);
         let exe_raw = track.exe.clone().flatten();
         let (exe, deleted) = match &exe_raw {
             Some(e) => match e.strip_suffix(" (deleted)") {

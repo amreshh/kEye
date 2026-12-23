@@ -34,7 +34,7 @@ const WAIT: Duration = Duration::from_millis(100 * SLACK);
 /// How long all of them together may, in each [`PERIOD`]: a mount can also be
 /// slow on purpose, once for each of a thousand programs.
 const WAIT_ALL: Duration = Duration::from_millis(300 * SLACK);
-const PERIOD: Duration = Duration::from_secs(2);
+const PERIOD: Duration = Duration::from_secs(2 * SLACK);
 /// Lookups that may hang at once. Past these none is started.
 const MAX_HUNG: usize = 4;
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -101,7 +101,7 @@ pub fn leads_to(path: &str, pids: &[u32]) -> Option<String> {
         // to be updated, which one dated in the future always is.
         Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
             let path = path.to_string();
-            in_time(move || open(&root, &path, 0).ok())??
+            in_time(move || open(&root, &path, 0).ok()).now()??
         }
         file => file.ok()?,
     };
@@ -109,11 +109,35 @@ pub fn leads_to(path: &str, pids: &[u32]) -> Option<String> {
     Some(String::from_utf8_lossy(real.as_os_str().as_bytes()).into_owned())
 }
 
-/// Whether `path` is there. `None` when its filesystem does not answer.
-pub fn exists(path: &str) -> Option<bool> {
-    match open(&folder("/").ok()?, path, RESOLVE_CACHED) {
-        Ok(_) => Some(true),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Some(false),
+/// What came of asking a filesystem.
+pub enum Asked<T> {
+    Known(T),
+    /// It has not answered yet. If it does, the answer comes here.
+    Waiting(mpsc::Receiver<T>),
+    /// Too much was waited already, or too many lookups hang.
+    Not,
+}
+
+impl<T> Asked<T> {
+    /// The answer, if there is one now.
+    pub fn now(self) -> Option<T> {
+        match self {
+            Asked::Known(t) => Some(t),
+            Asked::Waiting(_) | Asked::Not => None,
+        }
+    }
+}
+
+/// Whether `path` is there.
+pub fn exists(path: &str) -> Asked<bool> {
+    #[cfg(test)]
+    if let Some(a) = tests::ANSWERS.with_borrow_mut(std::collections::VecDeque::pop_front) {
+        return a;
+    }
+    let Ok(root) = folder("/") else { return Asked::Not };
+    match open(&root, path, RESOLVE_CACHED) {
+        Ok(_) => Asked::Known(true),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Asked::Known(false),
         Err(_) => {
             let path = path.to_string();
             in_time(move || std::path::Path::new(&path).exists())
@@ -121,17 +145,48 @@ pub fn exists(path: &str) -> Option<bool> {
     }
 }
 
-/// What `f` finds, on a thread of its own, unless it takes too long.
-fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+/// Whether a file is there, for one who asks again and again: while the
+/// filesystem has not answered, it is not asked anew, which would take one
+/// more of the few lookups that may hang.
+#[derive(Debug, Default)]
+pub struct Lookup(Option<(String, mpsc::Receiver<bool>)>);
+
+impl Lookup {
+    /// `None` when that is not known yet.
+    pub fn exists(&mut self, path: &str) -> Option<bool> {
+        if let Some((_, answer)) = self.0.take_if(|(of, _)| of == path) {
+            match answer.try_recv() {
+                Ok(there) => return Some(there),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.0 = Some((path.to_string(), answer));
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        self.0 = None;
+        match exists(path) {
+            Asked::Known(there) => Some(there),
+            Asked::Waiting(answer) => {
+                self.0 = Some((path.to_string(), answer));
+                None
+            }
+            Asked::Not => None,
+        }
+    }
+}
+
+/// What `f` finds, on a thread of its own, waiting for it only briefly.
+fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Asked<T> {
     let start = Instant::now();
     let waited = || WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let left = waited().left(start);
     if left.is_zero() {
-        return None;
+        return Asked::Not;
     }
     if RUNNING.fetch_add(1, Ordering::Relaxed) >= MAX_HUNG {
         RUNNING.fetch_sub(1, Ordering::Relaxed);
-        return None;
+        return Asked::Not;
     }
     let (tx, rx) = mpsc::sync_channel(1);
     let started = std::thread::Builder::new().name("keye-lookup".into()).spawn(move || {
@@ -141,16 +196,26 @@ fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<
     });
     if started.is_err() {
         RUNNING.fetch_sub(1, Ordering::Relaxed);
-        return None;
+        return Asked::Not;
     }
-    let found = rx.recv_timeout(left).ok();
+    let found = rx.recv_timeout(left);
     waited().spent += start.elapsed();
-    found
+    match found {
+        Ok(t) => Asked::Known(t),
+        Err(_) => Asked::Waiting(rx),
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    thread_local! {
+        /// What [`exists`] says next on this thread, in place of looking.
+        pub static ANSWERS: std::cell::RefCell<std::collections::VecDeque<Asked<bool>>> = const {
+            std::cell::RefCell::new(std::collections::VecDeque::new())
+        };
+    }
 
     #[test]
     fn follows_links_but_not_into_this_process() {
@@ -176,10 +241,11 @@ mod tests {
                 assert_eq!(leads_to(p, pids), None, "{p}");
             }
         }
-        assert_eq!((exists(&at("one")), exists(&at("none"))), (Some(true), Some(false)));
+        let there = |n: &str| exists(&at(n)).now();
+        assert_eq!((there("one"), there("none")), (Some(true), Some(false)));
         // Gone, and the kernel need not remember that it was there.
         std::fs::remove_file(at("file")).unwrap();
-        assert_eq!((exists(&at("file")), exists(&at("one"))), (Some(false), Some(false)));
+        assert_eq!((there("file"), there("one")), (Some(false), Some(false)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -202,9 +268,10 @@ mod tests {
         let (go, wait) = mpsc::channel::<()>();
         let start = std::time::Instant::now();
         let hung = in_time(move || wait.recv().is_ok());
-        assert_eq!(hung, None);
+        let Asked::Waiting(answer) = hung else { panic!("it can't know yet") };
         assert!(start.elapsed() < Duration::from_secs(5));
-        assert_eq!(in_time(|| true), Some(true), "others go on");
+        assert_eq!(in_time(|| true).now(), Some(true), "others go on");
         go.send(()).unwrap();
+        assert_eq!(answer.recv(), Ok(true), "late, but not lost");
     }
 }

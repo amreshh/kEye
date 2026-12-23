@@ -166,7 +166,7 @@ struct Raised {
 }
 
 /// What the engine knows about one process.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Track {
     /// When it started, in clock ticks after boot. With the pid it says
     /// which process this is: `None` until something tells.
@@ -176,8 +176,8 @@ struct Track {
     /// The program it runs now was in /tmp by its exec event, so /proc has
     /// nothing to add.
     from_tmp: bool,
-    /// The filesystem of its program did not say whether that is still there.
-    unanswered: bool,
+    /// Whether its program, which was deleted, is there again.
+    replaced: crate::lookup::Lookup,
     /// `None` until read; `Some(None)` when unreadable.
     exe: Option<Option<String>>,
     exe_tick: u64,

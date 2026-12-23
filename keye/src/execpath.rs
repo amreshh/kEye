@@ -86,7 +86,7 @@ impl Resolver {
             .filter(|&&p| p != 0)
             .filter_map(|p| std::fs::read_link(format!("/proc/{p}/cwd")).ok())
             .map(|dir| clean(&format!("{}/{file}", dir.display())))
-            .find(|p| crate::lookup::exists(p) == Some(true))
+            .find(|p| crate::lookup::exists(p).now() == Some(true))
             .unwrap_or_else(|| file.to_string())
     }
 }
