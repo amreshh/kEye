@@ -50,107 +50,134 @@ pub fn service(comm: &str) -> Option<Service> {
     }
 }
 
+// The names below are as the kernel keeps them: 15 bytes at most.
+
+const PKG: &[&str] = &[
+    "pacman",
+    "apt",
+    "apt-get",
+    "aptitude",
+    "dpkg",
+    "rpm",
+    "dnf",
+    "dnf5",
+    "yum",
+    "zypper",
+    "packagekitd",
+    "unattended-upgr",
+    "snapd",
+    "pamac-daemon",
+    "rpm-ostree",
+    "ostree",
+    "apk",
+    "xbps-install",
+    "emerge",
+    "nix",
+    "nix-daemon",
+    "flatpak",
+    "flatpak-system-",
+    "systemd-sysext",
+    "dpkg-deb",
+    "dpkg-divert",
+    "dpkg-query",
+    "dpkg-split",
+    "dpkg-trigger",
+    "dpkg-statoverri",
+    "dpkg-reconfigur",
+    "dpkg-preconfigu",
+    "dpkg-maintscrip",
+    "dpkg-realpath",
+    "dpkg-db-backup",
+    "dpkg-fsys-usrun",
+    "pacman-key",
+    "pacman-conf",
+    "pacman-db-upgra",
+];
+
+const TOOLS: &[&str] = &[
+    "useradd",
+    "usermod",
+    "userdel",
+    "groupadd",
+    "groupmod",
+    "groupdel",
+    "gpasswd",
+    "passwd",
+    "chpasswd",
+    "chsh",
+    "chfn",
+    "vipw",
+    "vigr",
+    "newusers",
+    "pwconv",
+    "grpconv",
+    "crontab",
+    "visudo",
+    "systemctl",
+    "systemd",
+    "systemd-sysuser",
+    "systemd-tmpfile",
+    "localectl",
+    "hostnamectl",
+    "accounts-daemon",
+    "sshd",
+    "ssh-keygen",
+    "authselect",
+    "pam-auth-update",
+    "update-alternat",
+    "ldconfig",
+    "depmod",
+    "udevadm",
+];
+
+const DEBUGGERS: &[&str] = &[
+    "gdb",
+    "lldb",
+    "lldb-server",
+    "strace",
+    "ltrace",
+    "rr",
+    "perf",
+    "valgrind",
+    "py-spy",
+    "rbspy",
+    "gcore",
+    "dlv",
+    "bpftrace",
+    "criu",
+    "heaptrack",
+    "memcheck-amd64-",
+    "dotnet-dump",
+    "dotnet-trace",
+    "pstack",
+    "eu-stack",
+    "coredumpctl",
+    "systemd-coredum",
+    "gdbserver",
+    "uftrace",
+    "frida-server",
+];
+
+/// Every name that excuses something: the kernel says of these programs
+/// where they are.
+#[cfg_attr(not(keye_ebpf), allow(dead_code))]
+pub fn trusted_names() -> impl Iterator<Item = &'static str> {
+    [PKG, TOOLS, DEBUGGERS].into_iter().flatten().copied()
+}
+
 /// Programs that install and remove packages: their writes to system
 /// paths are expected.
 pub fn is_package_manager(comm: &str) -> bool {
-    const PKG: &[&str] = &[
-        "pacman",
-        "apt",
-        "apt-get",
-        "aptitude",
-        "dpkg",
-        "rpm",
-        "dnf",
-        "dnf5",
-        "yum",
-        "zypper",
-        "packagekitd",
-        "unattended-upgr",
-        "snapd",
-        "pamac-daemon",
-        "rpm-ostree",
-        "ostree",
-        "apk",
-        "xbps-install",
-        "emerge",
-        "nix",
-        "nix-daemon",
-        "flatpak",
-        "flatpak-system-",
-        "systemd-sysext",
-    ];
-    PKG.contains(&comm) || comm.starts_with("dpkg-") || comm.starts_with("pacman-")
+    PKG.contains(&comm)
 }
 
 /// Tools whose job is to change accounts, cron, sudoers or units.
 pub fn is_admin_tool(comm: &str) -> bool {
-    const TOOLS: &[&str] = &[
-        "useradd",
-        "usermod",
-        "userdel",
-        "groupadd",
-        "groupmod",
-        "groupdel",
-        "gpasswd",
-        "passwd",
-        "chpasswd",
-        "chsh",
-        "chfn",
-        "vipw",
-        "vigr",
-        "newusers",
-        "pwconv",
-        "grpconv",
-        "crontab",
-        "visudo",
-        "systemctl",
-        "systemd",
-        "systemd-sysuser",
-        "systemd-tmpfile",
-        "localectl",
-        "hostnamectl",
-        "accounts-daemon",
-        "sshd",
-        "ssh-keygen",
-        "authselect",
-        "pam-auth-update",
-        "update-alternati",
-        "ldconfig",
-        "depmod",
-        "udevadm",
-    ];
     TOOLS.contains(&comm)
 }
 
 /// Debuggers and profilers: attaching is their job.
 pub fn is_debugger(comm: &str) -> bool {
-    const DEBUGGERS: &[&str] = &[
-        "gdb",
-        "lldb",
-        "lldb-server",
-        "strace",
-        "ltrace",
-        "rr",
-        "perf",
-        "valgrind",
-        "py-spy",
-        "rbspy",
-        "gcore",
-        "dlv",
-        "bpftrace",
-        "criu",
-        "heaptrack",
-        "memcheck-amd64-",
-        "dotnet-dump",
-        "dotnet-trace",
-        "pstack",
-        "eu-stack",
-        "coredumpctl",
-        "systemd-coredum",
-        "gdbserver",
-        "uftrace",
-        "frida-server",
-    ];
     DEBUGGERS.contains(&comm)
 }
 
@@ -211,6 +238,24 @@ pub fn in_tmp(path: &str) -> bool {
     const TMP: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
     const FINE: &[&str] = &["/tmp/.mount_", "/tmp/go-build", "/tmp/nix-build-", "/tmp/bazel", "/tmp/makeself"];
     TMP.iter().any(|t| path.starts_with(t)) && !FINE.iter().any(|f| path.starts_with(f))
+}
+
+/// Folders where only the system's packages put programs. Less than
+/// [`in_system`]: /usr/local and /opt are for what an administrator adds by
+/// hand, and Flatpaks run in a sandbox.
+pub fn in_packages(path: &str) -> bool {
+    const PACKAGES: &[&str] = &[
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/nix/store/",
+        "/gnu/store/",
+        "/snap/",
+        "/run/current-system/",
+    ];
+    PACKAGES.iter().any(|s| path.starts_with(s)) && !path.starts_with("/usr/local/")
 }
 
 /// Folders packages install to: a binary there that was deleted while
@@ -413,6 +458,15 @@ mod tests {
         assert!(is_shell("dash") && !is_shell("python3"));
         assert!(is_package_manager("pacman") && is_package_manager("dpkg-deb") && !is_package_manager("vim"));
         assert!(is_debugger("gdb") && !is_debugger("nc"));
+        // Longer ones would never match a process's name, nor fit the map.
+        for n in trusted_names() {
+            assert!(n.len() < keye_common::TASK_COMM_LEN, "{n}");
+        }
+        assert!(trusted_names().count() < keye_common::NAMES_MAX as usize);
+        assert!(in_packages("/usr/bin/apt") && in_packages("/nix/store/x-gdb/bin/gdb"));
+        for p in ["/root/apt", "/usr/local/bin/apt", "/opt/x/apt", "/home/dev/usr/bin/apt", "/usrx/apt"] {
+            assert!(!in_packages(p), "{p}");
+        }
     }
 
     #[test]

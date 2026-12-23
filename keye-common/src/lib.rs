@@ -67,6 +67,12 @@ pub const SEC_EVENTS_RING_BYTES: u32 = 1024 * 1024;
 /// entry is whose.
 pub const LOST_MAP: &str = "LOST";
 
+/// The program names that excuse something, for which the kernel sends where
+/// the program's file really is: names as in `task_struct.comm`, padded with
+/// NULs. Userspace fills it.
+pub const NAMES_MAP: &str = "NAMES";
+pub const NAMES_MAX: u32 = 256;
+
 /// Index of each ring's count in [`LOST_MAP`].
 pub mod lost {
     pub const EVENTS: u32 = 0;
@@ -314,8 +320,9 @@ pub const CWD_NAME_LEN: usize = 64;
 ///
 /// With the kind [`EventKind::Exe`], the program's file itself: its name
 /// and then its folders'. Sent before the exec event of a program in a
-/// world-writable folder, which the path in that may not show: it can lead
-/// there through a link.
+/// world-writable folder, and of root's programs with a name in
+/// [`NAMES_MAP`]. The path in the exec event may not show where they are: it
+/// can lead there through a link, or through a mount only the process sees.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CwdEvent {

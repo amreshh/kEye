@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use keye_common::{CWD_DEPTH, CWD_NAME_LEN, CwdEvent, cstr_bytes};
 
+use crate::detect::rules;
+
 /// How long a reading of the mounts is good for.
 const MOUNTS_FOR: Duration = Duration::from_secs(2);
 /// Folders kept for execs still to be read. They come right after, so more
@@ -38,14 +40,16 @@ pub struct Resolver {
 impl Resolver {
     /// Takes the folder of the exec whose event comes next.
     pub fn cwd(&mut self, e: &CwdEvent) {
-        let dir = self.resolve(e, false);
+        self.mounts();
+        let dir = inside(e, false).and_then(|p| place(&self.mounts, e.dev, &p));
         keep(&mut self.waiting, e.header.tgid, dir);
     }
 
     /// Takes the program's file of the exec whose event comes next: where
     /// it is, whatever link the path exec was given goes through.
     pub fn exe(&mut self, e: &CwdEvent) {
-        let file = self.resolve(e, true);
+        self.mounts();
+        let file = inside(e, true).and_then(|p| place_program(&self.mounts, e.dev, &p));
         keep(&mut self.programs, e.header.tgid, file);
     }
 
@@ -54,14 +58,12 @@ impl Resolver {
         self.programs.remove(&pid)
     }
 
-    /// The path an event's names stand for on this system. `cut`: also
-    /// where a name was too long to be sent whole.
-    fn resolve(&mut self, e: &CwdEvent, cut: bool) -> Option<String> {
+    /// Reads what is mounted again when that is old.
+    fn mounts(&mut self) {
         if self.read_at.is_none_or(|t| t.elapsed() >= MOUNTS_FOR) {
             self.read_at = Some(Instant::now());
             self.mounts = std::fs::read_to_string("/proc/self/mountinfo").map(|t| parse(&t)).unwrap_or_default();
         }
-        inside(e, cut).and_then(|p| place(&self.mounts, e.dev, &p))
     }
 
     /// The path `file`, which `pid` ran, stands for. A relative one whose
@@ -125,18 +127,34 @@ fn inside(e: &CwdEvent, cut: bool) -> Option<String> {
     Some(out)
 }
 
-/// Where `path` of the filesystem `dev` is mounted. Of several mounts, the
-/// one of the innermost folder: a btrfs subvolume, not the whole disk.
+/// Where `path` of the filesystem `dev` is mounted, everywhere it is. The
+/// one of the innermost folder comes first: a btrfs subvolume, not the
+/// whole disk.
+fn places(mounts: &[Mount], dev: u32, path: &str) -> Vec<String> {
+    let mut found: Vec<(usize, String)> = mounts
+        .iter()
+        .filter(|m| m.dev == dev)
+        .filter_map(|m| {
+            let root = m.root.trim_end_matches('/');
+            let rest = path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/'))?;
+            Some((root.len(), clean(&format!("{}/{rest}", m.at))))
+        })
+        .collect();
+    found.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 fn place(mounts: &[Mount], dev: u32, path: &str) -> Option<String> {
-    let mut best: Option<(&Mount, &str)> = None;
-    for m in mounts.iter().filter(|m| m.dev == dev) {
-        let root = m.root.trim_end_matches('/');
-        let Some(rest) = path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/')) else { continue };
-        if best.is_none_or(|(b, _)| root.len() > b.root.trim_end_matches('/').len()) {
-            best = Some((m, rest));
-        }
-    }
-    best.map(|(m, rest)| clean(&format!("{}/{rest}", m.at)))
+    places(mounts, dev, path).into_iter().next()
+}
+
+/// Where a program is. Its folder can also be mounted at a second place
+/// (`/usr` in a chroot): it is in /tmp if any of them is, and else in the
+/// system's folders if any is.
+fn place_program(mounts: &[Mount], dev: u32, path: &str) -> Option<String> {
+    let all = places(mounts, dev, path);
+    let tmp = all.iter().find(|p| rules::in_tmp(p));
+    tmp.or_else(|| all.iter().find(|p| rules::in_packages(p))).or(all.first()).cloned()
 }
 
 /// `/proc/self/mountinfo`: `36 35 0:32 /@home /home rw,... - btrfs ...`.
@@ -255,6 +273,16 @@ broken";
         let long = "n".repeat(CWD_NAME_LEN - 1);
         r.exe(&event(gone, 45, &[&long], true));
         assert!(r.program(gone).unwrap().starts_with("/tmp/nnn"));
+    }
+
+    #[test]
+    fn a_program_mounted_twice_is_the_systems() {
+        let mounts =
+            parse("22 1 0:30 /@ / rw - btrfs /dev/sda2 rw\n30 22 0:30 /@/usr /srv/chroot/usr rw - btrfs /dev/sda2 rw");
+        assert_eq!(place_program(&mounts, 30, "/@/usr/bin/apt").as_deref(), Some("/usr/bin/apt"));
+        assert_eq!(place(&mounts, 30, "/@/usr/bin").as_deref(), Some("/srv/chroot/usr/bin"));
+        assert_eq!(place_program(&mounts, 30, "/@/root/apt").as_deref(), Some("/root/apt"));
+        assert_eq!(place_program(&mounts, 31, "/@/usr/bin/apt"), None, "mounted only for the process");
     }
 
     #[test]

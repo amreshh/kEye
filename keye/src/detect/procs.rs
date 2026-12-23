@@ -16,6 +16,7 @@ impl Engine {
             let tick = self.tick;
             let t = self.meet(pid, Some(start));
             let first = !t.checked;
+            let from_tmp = t.from_tmp;
             t.checked = true;
             if first || (sweep_exe && t.exe_tick + 10 <= tick) {
                 t.exe =
@@ -56,14 +57,14 @@ impl Engine {
                     Some(p) => (p, true),
                     None => (e.as_str(), false),
                 };
-                if first && rules::in_tmp(path) {
+                if first && !from_tmp && rules::in_tmp(path) {
                     self.raise(
                         epoch,
                         pid,
                         &comm,
                         Some(path),
                         "exec-from-tmp",
-                        "",
+                        &tmp_key(path),
                         Severity::Med,
                         None,
                         AlertSource::Local,
@@ -78,7 +79,7 @@ impl Engine {
                             &comm,
                             Some(path),
                             "memfd-exec",
-                            "",
+                            path,
                             Severity::High,
                             None,
                             AlertSource::Local,
@@ -93,7 +94,7 @@ impl Engine {
                         &comm,
                         Some(path),
                         "deleted-exe",
-                        "",
+                        path,
                         Severity::High,
                         None,
                         AlertSource::Local,

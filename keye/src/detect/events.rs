@@ -128,17 +128,27 @@ impl Engine {
                         format!("started as {argv0}, a kernel thread's name, but it runs {file}"),
                     );
                 }
-                // The file's own path first: the one typed can be a link.
-                let paths = [program.shared.as_deref(), Some(file.as_str()).filter(|f| f.starts_with('/'))];
-                if let Some(path) = paths.into_iter().flatten().find(|p| rules::in_tmp(p)) {
+                // The file's own path first: the one typed can be a link. To
+                // a script, too, whose file the kernel says is its
+                // interpreter; that link is followed here, if it still is.
+                let typed = Some(file.clone()).filter(|f| f.starts_with('/'));
+                let leads_to = typed
+                    .as_ref()
+                    .and_then(|f| std::fs::canonicalize(f).ok())
+                    .map(|p| p.to_string_lossy().into_owned());
+                let from_tmp = [program.path, leads_to, typed].into_iter().flatten().find(|p| rules::in_tmp(p));
+                if let Some(t) = self.procs.get_mut(&pid) {
+                    t.from_tmp = from_tmp.is_some();
+                }
+                if let Some(path) = from_tmp {
                     let link = if path == file { String::new() } else { format!(", started as {file},") };
                     self.raise(
                         epoch,
                         pid,
                         &comm,
-                        Some(path),
+                        Some(&path),
                         "exec-from-tmp",
-                        "",
+                        &tmp_key(&path),
                         Severity::Med,
                         None,
                         AlertSource::Local,

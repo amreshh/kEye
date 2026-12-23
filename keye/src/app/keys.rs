@@ -134,8 +134,22 @@ impl App {
         }
     }
 
+    /// `p`. `cursor`: the screen has charts to move through time in.
+    fn toggle_pause(&mut self, cursor: bool) {
+        self.set_paused(!self.paused);
+        let mut msg = match (self.paused, self.not_live()) {
+            (false, _) => return self.flash("resumed"),
+            (true, None) => "paused, still watching: p resumes".to_string(),
+            (true, Some(_)) => "paused: p resumes".to_string(),
+        };
+        if cursor {
+            msg.push_str(", ← → move through time");
+        }
+        self.flash(msg);
+    }
+
     pub(super) fn alerts_key(&mut self, key: KeyEvent) {
-        let n = self.snap.alerts.list.len();
+        let n = self.alerts().list.len();
         let select = |app: &mut App, delta: isize| {
             if n > 0 {
                 app.alert_sel = (app.alert_sel as isize + delta).clamp(0, n as isize - 1) as usize;
@@ -150,11 +164,17 @@ impl App {
             KeyCode::Home => select(self, -1_000_000),
             KeyCode::End => select(self, 1_000_000),
             KeyCode::Enter => {
-                if let Some(pid) = self.snap.alerts.list.get(self.alert_sel).map(|a| a.pid) {
+                if let Some(pid) = self.alerts().list.get(self.alert_sel).map(|a| a.pid) {
+                    // Its detail is of now, too.
+                    if self.behind.is_some() {
+                        self.set_paused(false);
+                        self.flash("resumed");
+                    }
                     self.push(Screen::Flagged(pid));
                 }
             }
-            KeyCode::Char('a') => match self.snap.alerts.list.get(self.alert_sel) {
+            KeyCode::Char('p') => self.toggle_pause(false),
+            KeyCode::Char('a') => match self.alerts().list.get(self.alert_sel) {
                 Some(a) if a.allowlisted => self.flash("already allowlisted"),
                 Some(a) => {
                     let (rule, process, pid) = (a.rule.clone(), a.name.clone(), a.pid);
@@ -274,14 +294,7 @@ impl App {
                     "showing every process"
                 });
             }
-            KeyCode::Char('p') => {
-                self.set_paused(!self.paused);
-                self.flash(match (self.paused, self.not_live()) {
-                    (false, _) => "resumed",
-                    (true, None) => "paused, still watching: p resumes, ← → move through time",
-                    (true, Some(_)) => "paused: p resumes, ← → move through time",
-                });
-            }
+            KeyCode::Char('p') => self.toggle_pause(true),
             _ => {}
         }
     }
@@ -319,14 +332,7 @@ impl App {
             KeyCode::PageDown => move_by(self, 10),
             KeyCode::Home => move_by(self, -1_000_000),
             KeyCode::End => move_by(self, 1_000_000),
-            KeyCode::Char('p') => {
-                self.set_paused(!self.paused);
-                self.flash(match (self.paused, self.not_live()) {
-                    (false, _) => "resumed",
-                    (true, None) => "paused, still watching: p resumes",
-                    (true, Some(_)) => "paused",
-                });
-            }
+            KeyCode::Char('p') => self.toggle_pause(false),
             KeyCode::Char('t') => {
                 self.detail_threads = !self.detail_threads;
                 self.detail_scroll[FOCUS_CHILDREN] = 0;

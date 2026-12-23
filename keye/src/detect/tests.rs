@@ -77,7 +77,7 @@ fn exec(pid: u32, ppid: u32, uid: u32, comm: &str, file: &str, argv: &[&str]) ->
 /// What the kernel says of `file` when it is what it seems: root's, and
 /// not a link.
 fn root_program(file: &str) -> Program {
-    Program { owner: Some(0), name: file.rsplit('/').next().unwrap().into(), shared: None }
+    Program { owner: Some(0), name: file.rsplit('/').next().unwrap().into(), path: Some(file.into()) }
 }
 
 /// `ev`, of a process that started at `ticks`.
@@ -90,9 +90,9 @@ fn started(mut ev: SecEvent, ticks: u64) -> SecEvent {
 }
 
 /// `ev`, running this file.
-fn running(mut ev: SecEvent, owner: u32, name: &str, shared: Option<&str>) -> SecEvent {
+fn running(mut ev: SecEvent, owner: u32, name: &str, path: Option<&str>) -> SecEvent {
     let SecEvent::Exec { program, .. } = &mut ev else { unreachable!() };
-    *program = Program { owner: Some(owner), name: name.into(), shared: shared.map(Into::into) };
+    *program = Program { owner: Some(owner), name: name.into(), path: path.map(Into::into) };
     ev
 }
 
@@ -742,13 +742,21 @@ fn a_name_excuses_nothing() {
     let fake = |owner, name: &str| running(exec(pid, 1, 0, "apt", "/home/dev/apt", &["apt"]), owner, name, None);
     assert_eq!(wrote(vec![fake(1000, "apt"), cron_write(pid, 1, 0, "apt")]), 1);
     assert_eq!(wrote(vec![fake(0, "python3.13"), cron_write(pid, 1, 0, "apt")]), 1);
+    // Root's own copies, where no package puts one, and one that the kernel
+    // finds on no filesystem mounted here.
+    let at = |file: &str, name: &str| exec(pid, 1, 0, name, file, &[name]);
+    assert_eq!(wrote(vec![at("/root/apt", "apt"), cron_write(pid, 1, 0, "apt")]), 1);
+    assert_eq!(wrote(vec![at("/var/lib/.x/systemd", "systemd"), cron_write(pid, 1, 0, "systemd")]), 1);
+    assert_eq!(wrote(vec![at("/usr/local/bin/apt", "apt"), cron_write(pid, 1, 0, "apt")]), 1);
+    let hidden = running(at("/usr/bin/apt", "apt"), 0, "apt", None);
+    assert_eq!(wrote(vec![hidden, cron_write(pid, 1, 0, "apt")]), 1);
     // One that only calls itself that (prctl).
     let evil = running(exec(pid, 1, 0, "evil", "/home/dev/evil", &["evil"]), 1000, "evil", None);
     assert_eq!(wrote(vec![evil, cron_write(pid, 1, 0, "systemd")]), 1);
     // Root's scripts, by their path; a user can put one at any path.
     let script = |uid| {
         let ev = exec(pid, 1, uid, "unattended-upgr", "/usr/bin/unattended-upgrade", &["python3"]);
-        running(ev, 0, "python3.13", None)
+        running(ev, 0, "python3.13", Some("/usr/bin/python3.13"))
     };
     assert_eq!(wrote(vec![script(0), cron_write(pid, 1, 0, "unattended-upgr")]), 0);
     assert_eq!(wrote(vec![script(1000), cron_write(pid, 1, 1000, "unattended-upgr")]), 1);
@@ -769,6 +777,11 @@ fn a_false_debugger_is_an_attach() {
     assert_eq!(attach(Some(run("gdb", "/usr/bin/gdb")), "gdb", "ssh-agent"), 0);
     assert_eq!(attach(Some(own("gdb", "/home/dev/gdb")), "gdb", "ssh-agent"), 1);
     assert_eq!(attach(Some(own("evil", "/home/dev/evil")), "gdb", "ssh-agent"), 1);
+    // On a FUSE mount, which says the file is root's; and on one that only
+    // the process sees, over /usr.
+    let fuse = |path| running(run("gdb", "/usr/bin/gdb"), 0, "gdb", path);
+    assert_eq!(attach(Some(fuse(Some("/home/dev/mnt/gdb"))), "gdb", "ssh-agent"), 1);
+    assert_eq!(attach(Some(fuse(None)), "gdb", "ssh-agent"), 1);
     // A developer's own debugger, on their own program.
     assert_eq!(attach(Some(own("dlv", "/home/dev/go/bin/dlv")), "dlv", "server"), 0);
     assert_eq!(attach(Some(own("evil", "/home/dev/evil")), "evil", "server"), 1);
@@ -787,4 +800,77 @@ fn many_programs_started_forget_the_ended_first() {
     e.update(&mut s, inputs(events));
     assert!(e.execs.len() <= MAX_EXECS && e.execs.len() > MAX_EXECS - EXECS_DROPPED - 2, "{}", e.execs.len());
     assert!(e.execs.contains_key(&first), "still running");
+}
+
+#[test]
+fn each_program_in_tmp_is_reported() {
+    let pid = 5_000_050;
+    let run = |f: &str| started(exec(pid, 9140, 1000, "x", f, &["x"]), 100);
+    let found = |allow: &[&str], events: Vec<SecEvent>| {
+        let mut e = engine();
+        let mut cfg = config::Config::default();
+        cfg.detection.allowlist.exe = allow.iter().map(|a| a.to_string()).collect();
+        e.configure(&config::Loaded { path: None, status: Status::Missing, cfg });
+        let mut s = snap();
+        e.update(&mut s, inputs(events));
+        let tmp = s.alerts.list.iter().rev().filter(|a| a.pid == pid && a.rule == "exec-from-tmp");
+        tmp.map(|a| (a.reason.split(' ').nth(1).unwrap().to_string(), a.allowlisted)).collect::<Vec<_>>()
+    };
+    let (a, b) = ("/tmp/a".to_string(), "/tmp/b".to_string());
+    // One process that runs one program, then another, and the first again.
+    let events = || vec![run("/tmp/a"), run("/tmp/b"), run("/tmp/a")];
+    assert_eq!(found(&[], events()), [(a.clone(), false), (b.clone(), false)]);
+    assert_eq!(found(&["/tmp/a"], events()), [(a, true), (b, false)], "allowing one hides no other");
+}
+
+#[test]
+fn a_long_name_in_tmp_is_one_alert() {
+    // The kernel sends 63 bytes of a name, and /proc all of it.
+    let name = "n".repeat(100);
+    assert_eq!(tmp_key(&format!("/tmp/{name}/x")), tmp_key(&format!("/tmp/{}/x", &name[..63])));
+    assert_ne!(tmp_key("/tmp/a"), tmp_key("/tmp/b"));
+    let wide = "é".repeat(50);
+    let cut = String::from_utf8_lossy(&wide.as_bytes()[..63]).into_owned();
+    assert_eq!(tmp_key(&wide), tmp_key(&cut), "cut in the middle of a character");
+}
+
+#[test]
+fn a_link_to_a_script_in_tmp() {
+    let dir = std::env::temp_dir().join(format!("keye-tests-script-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.canonicalize().unwrap().join("x.sh").display().to_string();
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    // The link is somewhere else: this crate's build folder.
+    let link = std::env::current_exe().unwrap().with_file_name(format!("keye-tests-link-{}", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&script, &link).unwrap();
+    let mut e = engine();
+    let mut s = snap();
+    let link_path = link.display().to_string();
+    // The kernel says it runs a shell, which is not in /tmp.
+    let ev = exec(5_000_060, 9140, 1000, "x", &link_path, &["/bin/sh", &link_path]);
+    e.update(&mut s, inputs(vec![running(ev, 0, "bash", None)]));
+    std::fs::remove_file(&link).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let a = s.alerts.list.iter().find(|a| a.rule == "exec-from-tmp");
+    assert_eq!(a.is_some(), rules::in_tmp(&script));
+    assert!(a.is_none_or(|a| a.reason.contains(&format!("{script}, started as {link_path}"))));
+}
+
+#[test]
+fn the_program_a_process_runs_has_to_be_the_systems() {
+    // This test's own program is a user's.
+    let me = std::process::id();
+    assert_eq!(program_file(me, 1000).unwrap(), None);
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let path = std::fs::canonicalize("/usr/bin/sleep").unwrap().display().to_string();
+    // Until it has exec'd, the child still runs this test's.
+    let ran = (0..200).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        program_file(child.id(), 1000).ok().flatten()
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(ran, Some(path));
 }

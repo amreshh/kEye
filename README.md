@@ -391,7 +391,7 @@ is old.
 | `C` | containers and sandboxes |
 | `A` | AI agents |
 | `D` | doctor: what kEye can see on this system, and how to see more |
-| `p` | pause the screen: kEye goes on watching, recording and raising alerts, and the header counts the new ones |
+| `p` | pause the screen: kEye goes on watching, recording and raising alerts. The header counts the new ones and `!` lists them; opening one resumes |
 | `←` `→` | paused: move a cursor back and forth in time through every chart |
 | `R` | reload `keye.toml` |
 | `T` | theme picker: `↑↓` preview, `Enter` use it and save it in `keye.toml`, `Esc` cancel |
@@ -406,7 +406,7 @@ On the other screens (Esc goes back on each):
 | Screen | Keys |
 |---|---|
 | Process detail | `←→` tab · `Tab` panel · `t` threads · `c` follow a child · `p` pause · `k` kill · `r` renice |
-| Alerts | `↑↓` select · `Enter` the flagged process · `a` allowlist |
+| Alerts | `↑↓` select · `Enter` the flagged process · `a` allowlist · `p` pause |
 | Doctor | `f` the Falco rules, running and skipped (`↑↓ PgUp PgDn` scroll) |
 | Flagged process | `←→` tab · `s` stop · `k` kill · `K` kill its tree · `a` allowlist · `e` export a report · `!` all alerts |
 | Security | `Tab` panel · `/` filter · `c` filter by container · `a` allowlist · `b` reset the baseline · `e` export the view |
@@ -503,15 +503,20 @@ isn't in kEye's: `sudo sysctl kernel.bpf_stats_enabled=1`, then
 
 A process can call itself anything. So where a rule spares a program for
 what it is (a package manager writing to `/etc`, a debugger attaching), kEye
-goes by the file the kernel says it runs, which has to be root's and have
-that name. A script's file is its interpreter's, so there the path it was
-started by has to do, for root's only. Your own debuggers
-(`~/go/bin/dlv`) are spared too, except on processes that hold secrets, like
-`ssh-agent`. Without root, kEye can't look into root's processes that
-started before it, and has only their word.
+goes by the file the kernel says it runs. That has to be root's, have that
+name, and be where packages put programs: `/usr` but not `/usr/local` or
+`/opt`, or the Nix, Guix and snap folders. A script's file is its
+interpreter's, so there the path it was started by has to do, for root's
+only. Your own debuggers (`~/go/bin/dlv`) are spared too, except on
+processes that hold secrets, like `ssh-agent`; there one in a container
+raises an alert as well. Without root, kEye can't look into root's processes
+that started before it, and has only their word. And whoever is root can
+replace the real programs: this is about names, not about their files.
 
 A program in `/tmp` is one wherever the link to it is, as the kernel says
-where its file is.
+where its file is. For a script the kernel only knows the interpreter, so
+kEye follows the link itself when it reads the event: one that is gone by
+then is missed.
 
 ## Forged log lines
 

@@ -40,6 +40,13 @@ impl Queue {
         self.records.push((ts, at..self.bytes.len()));
     }
 
+    /// Whether there is room to spare for records with whole command lines.
+    /// Those can be 30 times the size: kept to a quarter, a few hundred of
+    /// them don't cost the thousands of processes that come after.
+    pub fn takes_long(&self) -> bool {
+        self.bytes.len() < self.limit / 4
+    }
+
     /// Takes the records up to `until`; the later ones stay.
     fn take(&mut self, until: u64) -> Queue {
         let all = std::mem::replace(self, Queue { limit: self.limit, lost: self.lost, ..Default::default() });
@@ -158,6 +165,20 @@ mod tests {
         assert_eq!(q.take(9).records.len(), 2);
         q.push(9, b"1234");
         assert_eq!((q.records.len(), q.lost), (1, 3));
+    }
+
+    #[test]
+    fn long_commands_leave_room_for_other_events() {
+        // As the reader does, with the sizes it sees.
+        let (short, whole) = (vec![0; 4312], vec![0; 120_234]);
+        let mut q = Queue::new(32 << 20);
+        for _ in 0..5000 {
+            q.push(1, if q.takes_long() { &whole } else { &short });
+        }
+        assert_eq!((q.records.len(), q.lost), (5000, 0));
+        assert!(!q.takes_long());
+        q.take(1);
+        assert!(q.takes_long(), "again once they were used");
     }
 
     fn head(pid: u32, args_len: usize) -> ExecHead {

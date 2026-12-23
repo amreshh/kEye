@@ -539,6 +539,12 @@ impl App {
         }
     }
 
+    /// The alerts as they are now, also while the rest of the screen is
+    /// paused: they are what a pause must not hide.
+    pub fn alerts(&self) -> &crate::state::Alerts {
+        &self.behind.as_deref().unwrap_or(&self.snap).alerts
+    }
+
     /// The process `pid` of the screen, to act on. None, and a message, when
     /// it is no longer that process.
     fn target(&mut self, pid: u32) -> Option<Target> {

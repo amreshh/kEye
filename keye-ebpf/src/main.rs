@@ -50,7 +50,7 @@ use aya_ebpf::programs::{BtfTracePointContext, FEntryContext, FExitContext, LsmC
 use keye_common::{
     ARGS_LEN, ARGS_LONG_LEN, CWD_DEPTH, CredEvent, CwdEvent, EVENTS_RING_BYTES, EventHeader, EventKind, ExecRecord,
     ExitEvent, FILE_DEPTH, FLOWS_RING_BYTES, FileEvent, FlowHeader, FlowSample, LAT_MAX_ENTRIES, LAT_SLOTS, LatKey,
-    NET_MAX_ENTRIES, NetBytes, PROC_DEV, PtraceEvent, SAMPLE_LEN, SAMPLED_MAX_ENTRIES, SAMPLES_PER_DIR,
+    NAMES_MAX, NET_MAX_ENTRIES, NetBytes, PROC_DEV, PtraceEvent, SAMPLE_LEN, SAMPLED_MAX_ENTRIES, SAMPLES_PER_DIR,
     SEC_EVENTS_RING_BYTES, SOCKS_MAX_ENTRIES, SockStats, TASK_COMM_LEN, TRACKED_MAX, WATCH_INODES_MAX, dir, file_op,
     lost, net, offsets, tracked, watch,
 };
@@ -100,6 +100,10 @@ static WATCH: Array<u32> = Array::with_max_entries(1, 0);
 /// secrets. Userspace fills it.
 #[map]
 static WATCH_INODES: HashMap<u64, u8> = HashMap::with_max_entries(WATCH_INODES_MAX, 0);
+
+/// The names that excuse something: where such a program is, is sent.
+#[map]
+static NAMES: HashMap<[u8; TASK_COMM_LEN], u8> = HashMap::with_max_entries(NAMES_MAX, 0);
 
 /// Processes whose writes, and reads of secrets, are all reported.
 #[map]
@@ -332,6 +336,24 @@ unsafe fn under_shared_folder(dentry: *const u8) -> bool {
     }
 }
 
+/// Whether the current process goes by a name in `NAMES` and root owns the
+/// program: its place then says whether it is the system's. An exec has set
+/// the name to the last part of the path it was given.
+#[inline(always)]
+unsafe fn has_trusted_name(exe: *const u8) -> bool {
+    unsafe {
+        let Some(inode) = read_at::<*const u8>(exe, off(&OFF_DENTRY_INODE)) else { return false };
+        if read_at::<u32>(inode, off(&OFF_INODE_UID)) != Some(0) {
+            return false;
+        }
+        // Not zeroed first, which would emit a memset: the helper writes all
+        // of it, NULs after the name.
+        let mut comm = core::mem::MaybeUninit::<[u8; TASK_COMM_LEN]>::uninit();
+        current_comm(comm.as_mut_ptr());
+        NAMES.get(comm.assume_init_ref()).is_some()
+    }
+}
+
 /// Sends the exec event of the current process, with room for `N` bytes of
 /// its arguments, which are the `args_len` bytes at `args`. False: the ring
 /// is full.
@@ -402,7 +424,7 @@ pub fn sched_process_exec(ctx: BtfTracePointContext) -> i32 {
             .and_then(|f| read_at::<*const u8>(f, off(&OFF_FILE_DENTRY)))
             .unwrap_or(core::ptr::null());
         // The paths first, so that userspace has them when it reads the exec.
-        if !exe.is_null() && under_shared_folder(exe) {
+        if !exe.is_null() && (under_shared_folder(exe) || has_trusted_name(exe)) {
             send_path(EventKind::Exe, exe);
         }
         if let Some(name) = read_at::<*const u8>(bprm, off(&OFF_BPRM_FILENAME))

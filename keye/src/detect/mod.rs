@@ -64,8 +64,10 @@ pub struct Program {
     pub owner: Option<u32>,
     /// The file's own name; a script's interpreter's.
     pub name: String,
-    /// Its path, when it is in a folder that anyone may write in.
-    pub shared: Option<String>,
+    /// Its path, for the programs the kernel sends it of: those in a folder
+    /// that anyone may write in, and root's with a name that excuses
+    /// something. None also for one that is not mounted anywhere here.
+    pub path: Option<String>,
 }
 
 /// What the eBPF side reports, decoded. `ts` is boot-time nanoseconds.
@@ -171,6 +173,9 @@ struct Track {
     start: Option<u64>,
     /// Its end was reported: the pid can be another process's next.
     exited: bool,
+    /// The program it runs now was in /tmp by its exec event, so /proc has
+    /// nothing to add.
+    from_tmp: bool,
     /// `None` until read; `Some(None)` when unreadable.
     exe: Option<Option<String>>,
     exe_tick: u64,
@@ -219,15 +224,19 @@ fn short_name(path: &str) -> String {
 }
 
 /// Whether a program that `uid` started as `file` is what that name says:
-/// root owns it, and it is called that itself. A link called `apt` in a home
-/// folder is not, whatever it leads to.
+/// root owns it, it is where packages put programs, and it is called that
+/// itself. The owner alone is not enough: a FUSE filesystem, which any user
+/// can mount, says of its files what it likes. Nor is a link called `apt` in
+/// a home folder, whatever it leads to.
 ///
-/// A script's own file is its interpreter, so there the path has to do, for
-/// root only: others can put what they like at any path, in a mount
+/// A script's own file is its interpreter, so there the path typed has to
+/// do, for root only: others can put what they like at any path, in a mount
 /// namespace of their own.
 fn trusted_name(file: &str, uid: u32, program: &Program) -> bool {
     let own_name = short_name(file) == short_name(&program.name);
-    program.owner == Some(0) && (own_name || (uid == 0 && rules::in_system(file)))
+    program.owner == Some(0)
+        && program.path.as_deref().is_some_and(rules::in_packages)
+        && (own_name || (uid == 0 && rules::in_packages(file)))
 }
 
 #[derive(Clone, Debug)]
@@ -677,14 +686,14 @@ impl Engine {
             return of(e);
         }
         // Running since before kEye, or forked and never ran a program.
-        match program_file(pid) {
-            Ok((path, 0)) => {
+        match program_file(pid, uid) {
+            Ok(Some(path)) => {
                 // Forked from a script: the exec of that says which.
                 let script = started(ppid).filter(|e| e.trusted && interpreter(&path)).map(|e| e.typed.clone());
                 let script = script.or_else(|| (uid == 0 && interpreter(&path)).then(|| script_of(pid)).flatten());
                 Identity::System(script.unwrap_or_else(|| short_name(&path)))
             }
-            Ok(_) => Identity::Other,
+            Ok(None) => Identity::Other,
             // Another user's process, which kEye may not look into without
             // root. For root's there is only its word.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && uid == 0 => {
@@ -758,14 +767,21 @@ impl Engine {
     }
 }
 
-/// The path of the file `pid` runs, and who owns it.
-fn program_file(pid: u32) -> std::io::Result<(String, u32)> {
+/// The path of the program that `pid`, `uid`'s, runs, if it is one of the
+/// system's: root's, where packages put programs.
+fn program_file(pid: u32, uid: u32) -> std::io::Result<Option<String>> {
     use std::os::unix::fs::MetadataExt as _;
     let exe = format!("/proc/{pid}/exe");
-    let path = std::fs::read_link(&exe)?.to_string_lossy().into_owned();
-    let path = path.strip_suffix(" (deleted)").unwrap_or(&path).to_string();
-    // Through the link: the file itself, not what is at its path now.
-    Ok((path, std::fs::metadata(&exe)?.uid()))
+    let link = std::fs::read_link(&exe)?.to_string_lossy().into_owned();
+    let path = link.strip_suffix(" (deleted)").unwrap_or(&link);
+    // Through the link: the file itself.
+    let file = std::fs::metadata(&exe)?;
+    // The path is the one in the process's mount namespace, where a user can
+    // mount anything on /usr. So it has to be the same file here; one that an
+    // upgrade replaced can't be, and passes for root's processes.
+    let same = std::fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (file.dev(), file.ino()));
+    let ours = file.uid() == 0 && rules::in_packages(path) && (same || (uid == 0 && file.nlink() == 0));
+    Ok(ours.then(|| path.to_string()))
 }
 
 /// Whether the program at `path` runs scripts, so that its own name does
@@ -781,8 +797,18 @@ fn script_of(pid: u32) -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
     let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let script = cmd.split(|&b| b == 0).skip(1).find(|a| !a.starts_with(b"-"))?;
-    let script = std::str::from_utf8(script).ok().filter(|s| rules::in_system(s) && !s.contains("/../"))?;
+    let script = std::str::from_utf8(script).ok().filter(|s| rules::in_packages(s) && !s.contains("/../"))?;
     (std::fs::metadata(script).ok()?.uid() == 0).then(|| short_name(script))
+}
+
+/// What tells a program in /tmp from another of the same process. The kernel
+/// cuts long names and /proc does not, so both are cut here.
+fn tmp_key(path: &str) -> String {
+    let name = |n: &str| {
+        let b = n.as_bytes();
+        String::from_utf8_lossy(&b[..b.len().min(keye_common::CWD_NAME_LEN - 1)]).into_owned()
+    };
+    path.split('/').map(name).collect::<Vec<_>>().join("/")
 }
 
 /// The first `max` bytes of `s`, not cut inside a character.

@@ -390,6 +390,25 @@ fn a_paused_screen_goes_on_watching() {
     assert_eq!(app.snap.cpu.history.len(), before + 2, "with no gap in the graphs");
     child.kill().unwrap();
     child.wait().unwrap();
+    // The alerts screen shows the newest all the while; opening one resumes.
+    app.on_key(key(KeyCode::Char('p')));
+    app.tick();
+    let alert = demo_app().snap.alerts.list[0].clone();
+    app.behind.as_mut().unwrap().alerts.list = vec![alert.clone()];
+    app.missed_alerts = 1;
+    app.on_key(key(KeyCode::Char('!')));
+    assert_eq!(app.alerts().list[0].reason, alert.reason);
+    let text = crate::ui::testing::screen(&mut app, 160, 30);
+    let header = text.lines().next().unwrap();
+    assert!(header.contains("PAUSED · 1 new alert ") && header.contains("still show here"), "{header}");
+    assert!(text.contains(&alert.rule), "{text}");
+    app.on_key(key(KeyCode::Char('p')));
+    assert!(!app.paused, "p resumes here, too");
+    app.on_key(key(KeyCode::Char('p')));
+    app.tick();
+    app.behind.as_mut().unwrap().alerts.list = vec![alert.clone()];
+    app.on_key(key(KeyCode::Enter));
+    assert!(!app.paused && app.screen() == Screen::Flagged(alert.pid));
     // A demo has nothing to miss: it stops.
     let mut app = demo_app();
     app.on_key(key(KeyCode::Char('p')));

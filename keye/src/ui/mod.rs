@@ -238,6 +238,17 @@ fn split_line(buf: &mut Buffer, area: Rect, left: Line, right: Line) {
     put(buf, area.x, area.y, area.width.saturating_sub(rw + 2), &left);
 }
 
+/// `PAUSED · 2 new alerts`: only the screen is, and what it doesn't show.
+fn paused(app: &App) -> Vec<Span<'static>> {
+    let t = &app.theme;
+    let mut tag = vec![sp("PAUSED", t.bold(t.yellow))];
+    if app.missed_alerts > 0 {
+        let s = if app.missed_alerts == 1 { "" } else { "s" };
+        tag.push(sp(format!(" · {} new alert{s}", app.missed_alerts), t.bold(t.red)));
+    }
+    tag
+}
+
 /// `kEye 0.1.0  host  up 02:21  load 3.55 1.76 0.99  tasks 671 · 1 running`
 /// on the left; `probes off  alerts 0  rules 0 active  self 0.0% · 8M
 /// every 1s  16:15:09` on the right. Narrow, whole items go: the version,
@@ -279,12 +290,7 @@ pub fn header_main(buf: &mut Buffer, area: Rect, app: &App) {
         tags.push(sp("  ", Style::new()));
     }
     if app.paused {
-        tags.push(sp("PAUSED", t.bold(t.yellow)));
-        // Only the screen is: what it is not showing.
-        if app.missed_alerts > 0 {
-            let s = if app.missed_alerts == 1 { "" } else { "s" };
-            tags.push(sp(format!(" · {} new alert{s}", app.missed_alerts), t.bold(t.red)));
-        }
+        tags.extend(paused(app));
         tags.push(sp("  ", Style::new()));
     }
     let mut probes = vec![
@@ -393,10 +399,15 @@ pub fn header_sub(buf: &mut Buffer, area: Rect, app: &App, crumbs: Vec<Span<'_>>
     left.extend(crumbs);
     let left = Line::from(left);
     // The note on the right goes before the crumbs are cut.
-    let clock = sp(format!("  {}", app.snap.clock), t.fg(t.yellow));
-    let note_w: usize = right.iter().map(|s| s.width()).sum();
-    let mut r = if left.width() + note_w + clock.width() + 2 <= area.width as usize { right } else { Vec::new() };
-    r.push(clock);
+    let mut end = Vec::new();
+    if app.paused {
+        end.push(sp("  ", Style::new()));
+        end.extend(paused(app));
+    }
+    end.push(sp(format!("  {}", app.snap.clock), t.fg(t.yellow)));
+    let width = |spans: &[Span]| spans.iter().map(|s| s.width()).sum::<usize>();
+    let mut r = if left.width() + width(&right) + width(&end) + 2 <= area.width as usize { right } else { Vec::new() };
+    r.extend(end);
     split_line(buf, area, left, Line::from(r));
 }
 
@@ -602,6 +613,15 @@ mod tests {
         let header = text.lines().next().unwrap();
         assert!(header.contains("PAUSED · 2 new alerts") && header.contains("probes 9 · "), "{header}");
         assert!(header.contains(" lost  alerts"), "{header}");
+        // On every screen, not just the main one.
+        for k in ['!', 'X', 'C', 'A', 'D'] {
+            app.on_key(key(KeyCode::Char(k)));
+            for w in [200, 80] {
+                let text = screen(&mut app, w, 50);
+                assert!(text.lines().next().unwrap().contains("PAUSED · 2 new alerts"), "{k} {w}: {text}");
+            }
+            app.on_key(key(KeyCode::Esc));
+        }
         app.on_key(key(KeyCode::Char('D')));
         let text = screen(&mut app, 200, 50);
         assert!(text.contains("lost 1200 exec and exit, 34 file, ptrace and credential"), "{text}");

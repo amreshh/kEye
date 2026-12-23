@@ -4,7 +4,8 @@
 //! decoding on the running kernel, which loading alone does not.
 //!
 //! It starts `sh` and `sleep`, runs a copy of `true` in a temp folder by a
-//! relative path and through a link, and `true` with long arguments, forks
+//! relative path and through a link, `systemctl --version`, and `true` with
+//! long arguments, forks
 //! a process whose main thread ends first, moves data over loopback TCP and UDP, sends
 //! one DNS question to a loopback address where nothing answers, and
 //! writes, syncs and deletes a 1 MiB file in /var/tmp. For the detection
@@ -19,7 +20,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use keye_common::{ARGS_LEN, ARGS_LONG_LEN, EventKind, NetBytes};
@@ -64,6 +65,7 @@ pub fn run(live: &mut Live, out: &mut String) -> bool {
     let mut r = Report { out, ok: true };
     processes(live, &mut r);
     relative(live, &mut r);
+    trusted(live, &mut r);
     long_args(live, &mut r);
     last_thread(live, &mut r);
     tcp(live, &mut r);
@@ -215,11 +217,49 @@ fn relative(live: &mut Live, r: &mut Report) {
     match program {
         None => r.line(Some(false), "link", format!("no exec event for {}/link", dir.display())),
         Some(p) => {
-            let good = p.owner == Some(uid) && p.name == "run" && p.shared == shared.then(|| want.clone());
-            let at = p.shared.as_deref().unwrap_or("not in a shared folder");
+            let good = p.owner == Some(uid) && p.name == "run" && p.path == shared.then(|| want.clone());
+            let at = p.path.as_deref().unwrap_or("not in a shared folder");
             let owner = p.owner.map_or("unknown".into(), |u| u.to_string());
             r.line(Some(good), "link", format!("link seen to run {} of uid {owner}: {at}", p.name));
         }
+    }
+}
+
+/// A program of the system's whose name excuses something: the kernel says
+/// where it is, and of others it doesn't.
+fn trusted(live: &mut Live, r: &mut Report) {
+    if !live.has("sched_process_exec") {
+        return r.line(None, "names", "sched_process_exec is not attached");
+    }
+    let known = ["/usr/bin/systemctl", "/usr/bin/udevadm", "/usr/bin/passwd"];
+    let Some(file) = known.iter().find_map(|f| std::fs::canonicalize(f).ok()) else {
+        return r.line(None, "names", "no program with a trusted name to run");
+    };
+    live.drain(|_| {});
+    let run = |cmd: &mut Command| {
+        cmd.arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).spawn().and_then(|mut c| {
+            let pid = c.id();
+            c.wait().map(|_| pid)
+        })
+    };
+    let (Ok(pid), Ok(other)) = (run(&mut Command::new(&file)), run(&mut Command::new("/bin/true"))) else {
+        return r.line(None, "names", format!("could not run {}", file.display()));
+    };
+    let events = sec_events(live);
+    let program = |pid: u32| {
+        events.iter().find_map(|e| match e {
+            SecEvent::Exec { pid: p, program, .. } if *p == pid => Some(program.clone()),
+            _ => None,
+        })
+    };
+    let want = file.display().to_string();
+    match (program(pid), program(other)) {
+        (Some(p), Some(o)) => {
+            let good = p.owner == Some(0) && p.path.as_ref() == Some(&want) && o.path.is_none();
+            let path = p.path.as_deref().unwrap_or("no path");
+            r.line(Some(good), "names", format!("{want} seen as {path}, and no path for /bin/true"));
+        }
+        _ => r.line(Some(false), "names", format!("no exec event for {want} or /bin/true")),
     }
 }
 

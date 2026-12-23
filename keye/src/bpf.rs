@@ -230,7 +230,7 @@ impl ShortTracker {
                     program: Program {
                         owner: (e.exe_uid != u32::MAX).then_some(e.exe_uid),
                         name: text(&e.exe_name),
-                        shared: self.paths.program(e.header.tgid),
+                        path: self.paths.program(e.header.tgid),
                     },
                 });
             }
@@ -619,8 +619,8 @@ mod live {
     use aya::programs::{BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, FEntry, FExit, Lsm};
     use aya::{Ebpf, EbpfLoader};
     use keye_common::{
-        BIO_LAT_MAP, EVENTS_MAP, FILE_COUNTS_MAP, FLOWS_MAP, LOST_MAP, LatKey, NET_BYTES_MAP, NetBytes, SEC_EVENTS_MAP,
-        SOCKS_MAP, SockStats, TRACK_ON_MAP, TRACKED_MAP, WATCH_INODES_MAP, WATCH_MAP, lost,
+        BIO_LAT_MAP, EVENTS_MAP, FILE_COUNTS_MAP, FLOWS_MAP, LOST_MAP, LatKey, NAMES_MAP, NET_BYTES_MAP, NetBytes,
+        SEC_EVENTS_MAP, SOCKS_MAP, SockStats, TRACK_ON_MAP, TRACKED_MAP, WATCH_INODES_MAP, WATCH_MAP, lost,
     };
 
     use super::queue::{self, Queue};
@@ -659,10 +659,8 @@ mod live {
                 for _ in 0..MOST {
                     let Some(record) = ring.next() else { break };
                     let Some(h) = queue::header(&record) else { continue };
-                    match queue::completed(&record) {
-                        Some(whole) => to.push(h.ts_ns, &whole),
-                        None => to.push(h.ts_ns, &record),
-                    }
+                    let whole = if to.takes_long() { queue::completed(&record) } else { None };
+                    to.push(h.ts_ns, whole.as_deref().unwrap_or(&record));
                 }
             }
             if let Some(ring) = &mut self.flows {
@@ -744,6 +742,14 @@ mod live {
             loader.override_global(o.0, v, true);
         }
         let mut ebpf = loader.load(OBJ).map_err(|e| chain(&e))?;
+        // Before the first exec event: without them no name is trusted.
+        if let Some(mut names) = ebpf.map_mut(NAMES_MAP).and_then(|m| BpfHashMap::<_, [u8; 16], u8>::try_from(m).ok()) {
+            for n in crate::detect::rules::trusted_names() {
+                let mut comm = [0; keye_common::TASK_COMM_LEN];
+                comm[..n.len()].copy_from_slice(n.as_bytes());
+                let _ = names.insert(&comm, &1, 0);
+            }
+        }
         let (mut attached, mut failed, mut unused) = (Vec::new(), Vec::new(), Vec::new());
         let cgroup = super::cgroup2_root()
             .ok_or_else(|| "no cgroup v2 hierarchy is mounted".to_string())
@@ -1592,7 +1598,7 @@ mod tests {
         assert_eq!(sec.len(), 1, "the cut record is no event");
         let SecEvent::Exec { argv, start_ns, program, .. } = &sec[0] else { panic!("{sec:?}") };
         assert_eq!((argv.join(" ").as_str(), *start_ns), ("ls -l", S - 1));
-        assert_eq!(*program, Program { owner: Some(0), name: "git".into(), shared: None });
+        assert_eq!(*program, Program { owner: Some(0), name: "git".into(), path: None });
     }
 
     /// The last two threads of a process can both report its end.
