@@ -849,13 +849,32 @@ fn a_link_to_a_script_in_tmp() {
     let mut s = snap();
     let link_path = link.display().to_string();
     // The kernel says it runs a shell, which is not in /tmp.
-    let ev = exec(5_000_060, 9140, 1000, "x", &link_path, &["/bin/sh", &link_path]);
+    let ev = exec(5_000_060, 0, 1000, "x", &link_path, &["/bin/sh", &link_path]);
     e.update(&mut s, inputs(vec![running(ev, 0, "bash", None)]));
     std::fs::remove_file(&link).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let a = s.alerts.list.iter().find(|a| a.rule == "exec-from-tmp");
     assert_eq!(a.is_some(), rules::in_tmp(&script));
     assert!(a.is_none_or(|a| a.reason.contains(&format!("{script}, started as {link_path}"))));
+}
+
+#[test]
+fn a_path_through_proc_is_not_keyes_own() {
+    use std::os::fd::AsRawFd as _;
+    // A file in /tmp that kEye has open, as its own program would be when
+    // it was unpacked there.
+    let path = std::env::temp_dir().join(format!("keye-tests-open-{}", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    let fd = file.as_raw_fd();
+    let ways = [format!("/dev/fd/{fd}"), format!("/proc/self/fd/{fd}"), "/proc/self/exe".to_string()];
+    for (pid, typed) in (5_000_080..).zip(ways) {
+        let mut e = engine();
+        let mut s = snap();
+        let ev = exec(pid, 0, 1000, "exe", &typed, &["runc", "init"]);
+        e.update(&mut s, inputs(vec![running(ev, 0, "runc", None)]));
+        assert!(s.alerts.list.iter().all(|a| a.rule != "exec-from-tmp"), "{typed}");
+    }
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]
@@ -873,4 +892,34 @@ fn the_program_a_process_runs_has_to_be_the_systems() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(ran, Some(path));
+}
+
+#[test]
+fn a_program_deleted_while_it_runs() {
+    let file = std::env::temp_dir().join(format!("keye-tests-gone-{}", std::process::id()));
+    std::fs::copy("/bin/sleep", &file).unwrap();
+    // Another test's fork can have the copy open for writing still.
+    let mut child = (0..200)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::process::Command::new(&file).arg("30").spawn().ok()
+        })
+        .unwrap();
+    let raised = |e: &mut Engine| {
+        let mut s = snap();
+        s.procs.list.push(proc_(child.id(), 1, 1000, "sleep", "sleep 30"));
+        e.update(&mut s, inputs(Vec::new()));
+        s.alerts.list.iter().filter(|a| a.rule == "deleted-exe").count()
+    };
+    assert_eq!(raised(&mut engine()), 0, "still there");
+    let old = file.with_extension("old");
+    std::fs::rename(&file, &old).unwrap();
+    std::fs::remove_file(&old).unwrap();
+    std::fs::write(&old, "rebuilt").unwrap();
+    assert_eq!(raised(&mut engine()), 0, "replaced");
+    std::fs::remove_file(&old).unwrap();
+    let mut e = engine();
+    assert_eq!((raised(&mut e), raised(&mut e)), (1, 1), "once");
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

@@ -16,7 +16,7 @@ impl Engine {
             let tick = self.tick;
             let t = self.meet(pid, Some(start));
             let first = !t.checked;
-            let from_tmp = t.from_tmp;
+            let (from_tmp, unanswered) = (t.from_tmp, t.unanswered);
             t.checked = true;
             if first || (sweep_exe && t.exe_tick + 10 <= tick) {
                 t.exe =
@@ -86,20 +86,27 @@ impl Engine {
                             format!("runs from memory ({path}), with no file on disk"),
                         );
                     }
-                } else if deleted && !std::path::Path::new(path).exists() && !rules::in_system(path) {
+                } else if deleted && !unanswered && !rules::in_system(path) {
                     // Replaced files exist again (an upgrade or a rebuild).
-                    self.raise(
-                        inp.now_epoch,
-                        pid,
-                        &comm,
-                        Some(path),
-                        "deleted-exe",
-                        path,
-                        Severity::High,
-                        None,
-                        AlertSource::Local,
-                        format!("its binary {path} was deleted after it started"),
-                    );
+                    let there = crate::lookup::exists(path);
+                    if there.is_none() {
+                        // Once is enough to wait for its filesystem.
+                        self.meet(pid, Some(start)).unanswered = true;
+                    }
+                    if there == Some(false) {
+                        self.raise(
+                            inp.now_epoch,
+                            pid,
+                            &comm,
+                            Some(path),
+                            "deleted-exe",
+                            path,
+                            Severity::High,
+                            None,
+                            AlertSource::Local,
+                            format!("its binary {path} was deleted after it started"),
+                        );
+                    }
                 }
             }
             if first && rules::is_shell(&comm) {

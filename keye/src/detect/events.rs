@@ -132,10 +132,7 @@ impl Engine {
                 // a script, too, whose file the kernel says is its
                 // interpreter; that link is followed here, if it still is.
                 let typed = Some(file.clone()).filter(|f| f.starts_with('/'));
-                let leads_to = typed
-                    .as_ref()
-                    .and_then(|f| std::fs::canonicalize(f).ok())
-                    .map(|p| p.to_string_lossy().into_owned());
+                let leads_to = typed.as_ref().and_then(|f| crate::lookup::leads_to(f, &[pid, ppid]));
                 let from_tmp = [program.path, leads_to, typed].into_iter().flatten().find(|p| rules::in_tmp(p));
                 if let Some(t) = self.procs.get_mut(&pid) {
                     t.from_tmp = from_tmp.is_some();

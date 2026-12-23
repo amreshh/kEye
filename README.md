@@ -515,8 +515,11 @@ replace the real programs: this is about names, not about their files.
 
 A program in `/tmp` is one wherever the link to it is, as the kernel says
 where its file is. For a script the kernel only knows the interpreter, so
-kEye follows the link itself when it reads the event: one that is gone by
-then is missed.
+kEye follows the link itself when it reads the event, among the files the
+process sees. One that is gone by then is missed, and so is one that goes
+through `/proc` or `/dev/fd`, which mean something else to each process. kEye
+doesn't wait for a disk or a network here, so it also misses one that the
+kernel no longer has in its cache, which is rare right after a start.
 
 ## Forged log lines
 

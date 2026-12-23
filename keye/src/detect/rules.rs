@@ -161,7 +161,7 @@ const DEBUGGERS: &[&str] = &[
 /// Every name that excuses something: the kernel says of these programs
 /// where they are.
 #[cfg_attr(not(keye_ebpf), allow(dead_code))]
-pub fn trusted_names() -> impl Iterator<Item = &'static str> {
+pub fn excusing_names() -> impl Iterator<Item = &'static str> {
     [PKG, TOOLS, DEBUGGERS].into_iter().flatten().copied()
 }
 
@@ -459,10 +459,10 @@ mod tests {
         assert!(is_package_manager("pacman") && is_package_manager("dpkg-deb") && !is_package_manager("vim"));
         assert!(is_debugger("gdb") && !is_debugger("nc"));
         // Longer ones would never match a process's name, nor fit the map.
-        for n in trusted_names() {
+        for n in excusing_names() {
             assert!(n.len() < keye_common::TASK_COMM_LEN, "{n}");
         }
-        assert!(trusted_names().count() < keye_common::NAMES_MAX as usize);
+        assert!(excusing_names().count() < keye_common::NAMES_MAX as usize);
         assert!(in_packages("/usr/bin/apt") && in_packages("/nix/store/x-gdb/bin/gdb"));
         for p in ["/root/apt", "/usr/local/bin/apt", "/opt/x/apt", "/home/dev/usr/bin/apt", "/usrx/apt"] {
             assert!(!in_packages(p), "{p}");

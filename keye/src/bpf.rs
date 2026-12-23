@@ -744,7 +744,7 @@ mod live {
         let mut ebpf = loader.load(OBJ).map_err(|e| chain(&e))?;
         // Before the first exec event: without them no name is trusted.
         if let Some(mut names) = ebpf.map_mut(NAMES_MAP).and_then(|m| BpfHashMap::<_, [u8; 16], u8>::try_from(m).ok()) {
-            for n in crate::detect::rules::trusted_names() {
+            for n in crate::detect::rules::excusing_names() {
                 let mut comm = [0; keye_common::TASK_COMM_LEN];
                 comm[..n.len()].copy_from_slice(n.as_bytes());
                 let _ = names.insert(&comm, &1, 0);

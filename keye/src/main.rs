@@ -16,6 +16,7 @@ mod features;
 mod flows;
 mod fmt;
 mod history;
+mod lookup;
 mod metrics;
 mod record;
 mod reports;

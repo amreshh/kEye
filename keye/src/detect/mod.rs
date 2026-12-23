@@ -176,6 +176,8 @@ struct Track {
     /// The program it runs now was in /tmp by its exec event, so /proc has
     /// nothing to add.
     from_tmp: bool,
+    /// The filesystem of its program did not say whether that is still there.
+    unanswered: bool,
     /// `None` until read; `Some(None)` when unreadable.
     exe: Option<Option<String>>,
     exe_tick: u64,
@@ -774,13 +776,16 @@ fn program_file(pid: u32, uid: u32) -> std::io::Result<Option<String>> {
     let exe = format!("/proc/{pid}/exe");
     let link = std::fs::read_link(&exe)?.to_string_lossy().into_owned();
     let path = link.strip_suffix(" (deleted)").unwrap_or(&link);
+    if !rules::in_packages(path) {
+        return Ok(None);
+    }
     // Through the link: the file itself.
     let file = std::fs::metadata(&exe)?;
     // The path is the one in the process's mount namespace, where a user can
     // mount anything on /usr. So it has to be the same file here; one that an
     // upgrade replaced can't be, and passes for root's processes.
     let same = std::fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (file.dev(), file.ino()));
-    let ours = file.uid() == 0 && rules::in_packages(path) && (same || (uid == 0 && file.nlink() == 0));
+    let ours = file.uid() == 0 && (same || (uid == 0 && file.nlink() == 0));
     Ok(ours.then(|| path.to_string()))
 }
 
