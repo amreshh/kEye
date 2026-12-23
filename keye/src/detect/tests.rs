@@ -41,7 +41,7 @@ fn engine() -> Engine {
     );
     // No real files in these tests: an empty watch list, not this
     // machine's homes.
-    e.places = vec![
+    e.watch.places = vec![
         files::Watched {
             path: "/etc/cron.d".into(),
             kind: keye_common::watch::PERSIST,
@@ -55,8 +55,8 @@ fn engine() -> Engine {
             home_uid: Some(1000),
         },
     ];
-    e.inodes.by_ino.insert(100, vec![0]);
-    e.inodes.by_ino.insert(200, vec![1]);
+    e.watch.inodes.by_ino.insert(100, vec![0]);
+    e.watch.inodes.by_ino.insert(200, vec![1]);
     e
 }
 
@@ -212,7 +212,7 @@ fn persistence_writes() {
     assert!(rows.is_empty());
     let mut inp = inputs(vec![]);
     inp.hooks.files = true;
-    e.inodes_at = Some(Instant::now());
+    e.watch.scanned_at = Some(Instant::now());
     e.update(&mut s, inp);
     let rows: Vec<_> =
         s.security.files.iter().flatten().map(|r| (r.process.clone(), r.path.clone(), r.note.clone())).collect();
@@ -527,6 +527,7 @@ fn isolation_alerts_from_the_groups() {
     s.net.conns = Some(vec![conn(12210, "198.51.100.20:443"), conn(12210, "127.0.0.1:631"), conn(7000, "10.0.0.1:80")]);
     e.check_isolation(&mut s, 1_800_000_000, true);
     let got: Vec<(u32, &str, &str, Severity)> = e
+        .alerts
         .raised
         .iter()
         .map(|r| (r.alert.pid, r.alert.name.as_str(), r.alert.rule.as_str(), r.alert.severity))
@@ -541,7 +542,7 @@ fn isolation_alerts_from_the_groups() {
         ],
         "one escape alert, not one for the inherited child; a container's own traffic is fine"
     );
-    let escape = &e.raised[1].alert;
+    let escape = &e.alerts.raised[1].alert;
     assert_eq!(escape.reason, "started with --unshare-net, but pid 12210 called setns() into the host net namespace");
     assert_eq!(escape.technique.as_deref(), Some("T1611"));
     assert_eq!(s.containers.groups[0].alert.as_deref(), Some("⚠ net escaped via setns()"));
@@ -549,7 +550,7 @@ fn isolation_alerts_from_the_groups() {
     assert_eq!(s.containers.groups[1].alert.as_deref(), Some("⚠ privileged: every capability"));
     // Once each.
     e.check_isolation(&mut s, 1_800_000_001, true);
-    assert_eq!(e.raised.len(), 4);
+    assert_eq!(e.alerts.raised.len(), 4);
 }
 
 #[test]
@@ -578,7 +579,7 @@ fn every_alert_of_a_burst_goes_out() {
     assert_eq!(pids, (20_000..20_000 + burst).collect::<Vec<_>>(), "all, oldest first");
     assert!(e.new_alerts().iter().all(|a| !a.parents.is_empty()));
     assert_eq!(s.alerts.raised.iter().sum::<u64>(), e.new_alerts().len() as u64);
-    assert_eq!((s.alerts.list.len(), e.raised.len()), (MAX_ROWS, MAX_ALERTS));
+    assert_eq!((s.alerts.list.len(), e.alerts.raised.len()), (MAX_ROWS, MAX_ALERTS));
     e.update(&mut s, inputs(vec![]));
     assert!(e.new_alerts().is_empty());
 }

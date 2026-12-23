@@ -788,7 +788,7 @@ impl Engine {
                 f.reason.clone(),
             );
             if raised {
-                let allowlisted = self.raised.back().is_some_and(|r| r.alert.allowlisted);
+                let allowlisted = self.alerts.raised.back().is_some_and(|r| r.alert.allowlisted);
                 if let Some(s) = self.agents.sessions.get_mut(&f.session) {
                     s.alerts.push((f.pid, f.rule.to_string(), f.reason));
                     s.raised.insert(seen, (allowlisted, f.severity));
@@ -871,7 +871,7 @@ impl Engine {
                 if let Some(h) = &s.home {
                     for d in own_dirs(Path::new(h), &s.agent) {
                         if let Ok(m) = std::fs::metadata(&d) {
-                            self.anchors.insert(m.ino(), d.to_string_lossy().into_owned());
+                            self.watch.anchors.insert(m.ino(), d.to_string_lossy().into_owned());
                         }
                     }
                 }
@@ -882,7 +882,7 @@ impl Engine {
                 let dir = cwd(p.pid).filter(|d| d != Path::new("/"));
                 s.project_ino = dir.as_ref().and_then(|d| std::fs::metadata(d).ok()).map(|m| m.ino());
                 if let (Some(d), Some(ino)) = (&dir, s.project_ino) {
-                    self.anchors.insert(ino, d.to_string_lossy().into_owned());
+                    self.watch.anchors.insert(ino, d.to_string_lossy().into_owned());
                 }
                 s.project = dir;
             }
@@ -1181,6 +1181,7 @@ impl Engine {
             let mut open = 0;
             for (pid, rule, reason) in &s.alerts {
                 let Some(r) = self
+                    .alerts
                     .raised
                     .iter()
                     .rev()
@@ -1455,8 +1456,8 @@ mod tests {
             s.project = Some(PathBuf::from("/home/dev/src/keye"));
             s.project_ino = Some(PROJECT);
             s.home = Some("/home/dev".into());
-            e.anchors.insert(HOME, "/home/dev".into());
-            e.anchors.insert(PROJECT, "/home/dev/src/keye".into());
+            e.watch.anchors.insert(HOME, "/home/dev".into());
+            e.watch.anchors.insert(PROJECT, "/home/dev/src/keye".into());
             // Watched secrets: ~/.aws, and /root/.ssh on another btrfs
             // subvolume, where its inode number is the same as /home/dev's.
             let secret = |path: &str| crate::detect::files::Watched {
@@ -1465,9 +1466,9 @@ mod tests {
                 technique: "T1552.001",
                 home_uid: None,
             };
-            e.places = vec![secret("/home/dev/.aws"), secret("/root/.ssh")];
-            e.inodes.by_ino.insert(AWS, vec![0]);
-            e.inodes.by_ino.insert(HOME, vec![1]);
+            e.watch.places = vec![secret("/home/dev/.aws"), secret("/root/.ssh")];
+            e.watch.inodes.by_ino.insert(AWS, vec![0]);
+            e.watch.inodes.by_ino.insert(HOME, vec![1]);
             e.agents.last = Some(Instant::now() - Duration::from_secs(1));
             let conn = |pid, peer: &str, remote: &str, tx: f64, rx: f64| Conn {
                 pid,
