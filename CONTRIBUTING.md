@@ -32,7 +32,7 @@ happens and says what to update.
 
 The [pull request template](.github/pull_request_template.md) asks what
 changes, why, and how you tested it. Merging into `main` releases the next
-version.
+version, unless only the docs and `.github/` (other than `ci.yaml`) changed.
 
 CI and the release process are described at the top of
 [`.github/workflows/ci.yaml`](.github/workflows/ci.yaml), and the packages
