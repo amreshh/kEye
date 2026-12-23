@@ -11,8 +11,8 @@ use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 /// `struct open_how` of openat2(2).
 #[repr(C)]
@@ -27,20 +27,43 @@ const RESOLVE_IN_ROOT: u64 = 0x10;
 /// Fails with EAGAIN rather than ask a filesystem (Linux 5.12).
 const RESOLVE_CACHED: u64 = 0x20;
 
-/// How long [`exists`] waits for a filesystem.
-const WAIT: Duration = Duration::from_millis(100);
+/// The tests wait longer: a busy machine is not what they are about.
+const SLACK: u64 = if cfg!(test) { 10 } else { 1 };
+/// How long one lookup waits for a filesystem.
+const WAIT: Duration = Duration::from_millis(100 * SLACK);
+/// How long all of them together may, in each [`PERIOD`]: a mount can also be
+/// slow on purpose, once for each of a thousand programs.
+const WAIT_ALL: Duration = Duration::from_millis(300 * SLACK);
+const PERIOD: Duration = Duration::from_secs(2);
 /// Lookups that may hang at once. Past these none is started.
 const MAX_HUNG: usize = 4;
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+static WAITED: Mutex<Waited> = Mutex::new(Waited { began: None, spent: Duration::ZERO });
 
-/// Opens `path`, as seen from the folder `root`, by what the kernel has in
-/// its cache alone: a program that has just been started is.
-fn cached(root: &File, path: &str) -> io::Result<OwnedFd> {
+/// When the period began, and how long it was waited in it.
+struct Waited {
+    began: Option<Instant>,
+    spent: Duration,
+}
+
+impl Waited {
+    /// How long the next lookup may wait.
+    fn left(&mut self, now: Instant) -> Duration {
+        if self.began.is_none_or(|b| now.duration_since(b) >= PERIOD) {
+            *self = Self { began: Some(now), spent: Duration::ZERO };
+        }
+        WAIT_ALL.saturating_sub(self.spent).min(WAIT)
+    }
+}
+
+/// Opens `path`, as seen from the folder `root`. With [`RESOLVE_CACHED`] in
+/// `how`, by what the kernel has in its cache alone.
+fn open(root: &File, path: &str, how: u64) -> io::Result<OwnedFd> {
     let path = std::ffi::CString::new(path)?;
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
         mode: 0,
-        resolve: RESOLVE_NO_MAGICLINKS | RESOLVE_IN_ROOT | RESOLVE_CACHED,
+        resolve: RESOLVE_NO_MAGICLINKS | RESOLVE_IN_ROOT | how,
     };
     let mut tries = 0;
     loop {
@@ -68,33 +91,44 @@ fn folder(path: &str) -> io::Result<File> {
 }
 
 /// Where the absolute `path` leads for the first of `pids` that still runs,
-/// or else here. `None` when that is not known at once, or goes through a
-/// link that means something else to each process.
+/// or else here. `None` when its filesystem does not answer, or it goes
+/// through a link that means something else to each process.
 pub fn leads_to(path: &str, pids: &[u32]) -> Option<String> {
     let of = |pid: &u32| (*pid != 0).then(|| folder(&format!("/proc/{pid}/root")).ok())?;
     let root = pids.iter().find_map(of).or_else(|| folder("/").ok())?;
-    let file = cached(&root, path).ok()?;
+    let file = match open(&root, path, RESOLVE_CACHED) {
+        // Not just what is not in the cache: also a link whose access time is
+        // to be updated, which one dated in the future always is.
+        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+            let path = path.to_string();
+            in_time(move || open(&root, &path, 0).ok())??
+        }
+        file => file.ok()?,
+    };
     let real = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
     Some(String::from_utf8_lossy(real.as_os_str().as_bytes()).into_owned())
 }
 
-/// Whether `path` is there, if the kernel knows without asking.
-pub fn known(path: &str) -> Option<bool> {
-    match cached(&folder("/").ok()?, path) {
+/// Whether `path` is there. `None` when its filesystem does not answer.
+pub fn exists(path: &str) -> Option<bool> {
+    match open(&folder("/").ok()?, path, RESOLVE_CACHED) {
         Ok(_) => Some(true),
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Some(false),
-        Err(_) => None,
+        Err(_) => {
+            let path = path.to_string();
+            in_time(move || std::path::Path::new(&path).exists())
+        }
     }
 }
 
-/// Whether `path` is there. `None` when its filesystem does not answer.
-pub fn exists(path: &str) -> Option<bool> {
-    let path = path.to_string();
-    known(&path).or_else(|| in_time(move || std::path::Path::new(&path).exists()))
-}
-
 /// What `f` finds, on a thread of its own, unless it takes too long.
-fn in_time(f: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
+fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let start = Instant::now();
+    let waited = || WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    let left = waited().left(start);
+    if left.is_zero() {
+        return None;
+    }
     if RUNNING.fetch_add(1, Ordering::Relaxed) >= MAX_HUNG {
         RUNNING.fetch_sub(1, Ordering::Relaxed);
         return None;
@@ -109,7 +143,9 @@ fn in_time(f: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
         RUNNING.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
-    rx.recv_timeout(WAIT).ok()
+    let found = rx.recv_timeout(left).ok();
+    waited().spent += start.elapsed();
+    found
 }
 
 #[cfg(test)]
@@ -128,6 +164,9 @@ mod tests {
         for (to, name) in [(at("file").as_str(), "one"), ("one", "two"), ("/proc/self/exe", "exe"), (&fd, "fd")] {
             std::os::unix::fs::symlink(to, at(name)).unwrap();
         }
+        // The first to follow a link updates its access time, but for one
+        // made just now: past the clock's tick.
+        std::thread::sleep(Duration::from_millis(20));
         let me = [std::process::id()];
         for pids in [&me[..], &[], &[0, u32::MAX - 1]] {
             for n in ["file", "one", "two"] {
@@ -142,6 +181,20 @@ mod tests {
         std::fs::remove_file(at("file")).unwrap();
         assert_eq!((exists(&at("file")), exists(&at("one"))), (Some(false), Some(false)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn many_slow_lookups_wait_no_longer_than_a_few() {
+        let start = Instant::now();
+        let mut w = Waited { began: None, spent: Duration::ZERO };
+        let mut total = Duration::ZERO;
+        for _ in 0..1000 {
+            let left = w.left(start);
+            w.spent += left;
+            total += left;
+        }
+        assert_eq!(total, WAIT_ALL);
+        assert_eq!(w.left(start + PERIOD), WAIT, "again after a while");
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl Resolver {
             .filter(|&&p| p != 0)
             .filter_map(|p| std::fs::read_link(format!("/proc/{p}/cwd")).ok())
             .map(|dir| clean(&format!("{}/{file}", dir.display())))
-            .find(|p| crate::lookup::known(p) == Some(true))
+            .find(|p| crate::lookup::exists(p) == Some(true))
             .unwrap_or_else(|| file.to_string())
     }
 }
@@ -290,8 +290,6 @@ broken";
         let mut r = Resolver::default();
         let here = std::env::current_dir().unwrap();
         let want = here.join("Cargo.toml").display().to_string();
-        // As after an exec, the kernel has just used it.
-        assert!(std::fs::exists(&want).unwrap());
         assert_eq!(r.absolute("./Cargo.toml", std::process::id(), 0), want);
         assert_eq!(r.absolute("./Cargo.toml", u32::MAX - 1, std::process::id()), want);
         assert_eq!(r.absolute("./no-such-file", std::process::id(), 0), "./no-such-file");

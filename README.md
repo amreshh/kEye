@@ -518,8 +518,8 @@ where its file is. For a script the kernel only knows the interpreter, so
 kEye follows the link itself when it reads the event, among the files the
 process sees. One that is gone by then is missed, and so is one that goes
 through `/proc` or `/dev/fd`, which mean something else to each process. kEye
-doesn't wait for a disk or a network here, so it also misses one that the
-kernel no longer has in its cache, which is rare right after a start.
+waits only briefly for a disk or a network here, so it also misses one on a
+mount that doesn't answer.
 
 ## Forged log lines
 

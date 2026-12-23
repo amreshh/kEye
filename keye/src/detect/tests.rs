@@ -845,6 +845,8 @@ fn a_link_to_a_script_in_tmp() {
     let link = std::env::current_exe().unwrap().with_file_name(format!("keye-tests-link-{}", std::process::id()));
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&script, &link).unwrap();
+    // Past the clock's tick, so that following it updates its access time.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     let mut e = engine();
     let mut s = snap();
     let link_path = link.display().to_string();
