@@ -551,3 +551,58 @@ fn isolation_alerts_from_the_groups() {
     e.check_isolation(&mut s, 1_800_000_001, true);
     assert_eq!(e.raised.len(), 4);
 }
+
+#[test]
+fn a_name_that_is_no_path_is_not_learned() {
+    let mut e = engine();
+    e.baseline = baseline::Baseline::load(None, 3, 1_800_000_000);
+    let mut s = snap();
+    e.update(
+        &mut s,
+        inputs(vec![exec(7001, 9140, 33, "x", "/tmp/x", &["./x"]), exec(7002, 9140, 33, "x", "./y", &["./y"])]),
+    );
+    assert_eq!(rules_of(&s, 7001), ["exec-from-tmp"]);
+    assert_eq!(e.baseline.binary("/tmp/x", 1_800_000_000), baseline::Seen::Known);
+    assert_eq!(e.baseline.binary("./y", 1_800_000_000), baseline::Seen::Learnt, "not known from the exec");
+}
+
+#[test]
+fn every_alert_of_a_burst_goes_out() {
+    let mut e = engine();
+    let mut s = snap();
+    // More than the list shows, and more than are kept.
+    let burst = 1200;
+    let evs = (0..burst).map(|i| exec(20_000 + i, 9140, 33, "x", "/tmp/x", &["./x"])).collect();
+    e.update(&mut s, inputs(evs));
+    let pids: Vec<u32> = e.new_alerts().iter().filter(|a| a.rule == "exec-from-tmp").map(|a| a.pid).collect();
+    assert_eq!(pids, (20_000..20_000 + burst).collect::<Vec<_>>(), "all, oldest first");
+    assert!(e.new_alerts().iter().all(|a| !a.parents.is_empty()));
+    assert_eq!(s.alerts.raised.iter().sum::<u64>(), e.new_alerts().len() as u64);
+    assert_eq!((s.alerts.list.len(), e.raised.len()), (MAX_ROWS, MAX_ALERTS));
+    e.update(&mut s, inputs(vec![]));
+    assert!(e.new_alerts().is_empty());
+}
+
+#[test]
+fn a_program_that_is_only_called_sudo_is_no_elevation() {
+    let cred = |pid| SecEvent::Cred {
+        ts: 99 * S,
+        pid,
+        comm: "fish".into(),
+        old_uid: 1000,
+        old_euid: 1000,
+        old_suid: 1000,
+        new_euid: 0,
+        caps: 0,
+    };
+    let sudo = |pid| exec(pid, 9140, 1000, "sudo", "/usr/bin/sudo", &["sudo", "id"]);
+    let pids = |s: &Snapshot| s.security.logins.rows.iter().map(|r| r.pid).collect::<Vec<_>>();
+    let mut e = engine();
+    let mut s = snap();
+    // Until the hook is known to work, the name has to do.
+    e.update(&mut s, inputs(vec![sudo(600)]));
+    assert_eq!(pids(&s), [600]);
+    // The path is right in both: a mount namespace can fake it.
+    e.update(&mut s, inputs(vec![cred(601), sudo(601), sudo(602)]));
+    assert_eq!(pids(&s), [601, 600]);
+}

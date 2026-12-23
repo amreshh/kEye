@@ -1,16 +1,16 @@
 //! `keye --daemon`'s metrics: the snapshot in the Prometheus text format,
 //! served over plain HTTP at `/metrics`.
 //!
-//! The server is a thread with a blocking listener, one request at a
-//! time; it serves the text the daemon's last tick wrote, so a scrape
-//! never waits for a sample. Rates are gauges, as kEye already measures
+//! The server is a thread with a blocking listener and one more for each
+//! client, a few at a time and none for long; it serves the text the
+//! daemon's last tick wrote, so a scrape never waits for a sample. Rates are gauges, as kEye already measures
 //! them per second.
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::state::{Probes, Severity, Snapshot};
 
@@ -34,25 +34,53 @@ impl Published {
     }
 }
 
-/// Binds `addr` and serves on a thread.
+/// How long a client may take, from its connection to the last byte of its
+/// answer.
+const CLIENT_TIME: Duration = Duration::from_secs(5);
+/// Clients answered at once; more are turned away.
+const MAX_CLIENTS: usize = 16;
+
+/// Binds `addr` and serves on a thread, each client on one of its own.
 pub fn serve(addr: SocketAddr, published: Published) -> std::io::Result<SocketAddr> {
+    serve_within(addr, published, CLIENT_TIME)
+}
+
+fn serve_within(addr: SocketAddr, published: Published, time: Duration) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     std::thread::Builder::new().name("keye-metrics".into()).spawn(move || {
+        // Every client's thread holds a clone.
+        let clients = Arc::new(());
         for stream in listener.incoming().flatten() {
-            let _ = answer(stream, &published);
+            if Arc::strong_count(&clients) > MAX_CLIENTS {
+                continue;
+            }
+            let (published, client) = (published.clone(), clients.clone());
+            let _ = std::thread::Builder::new().name("keye-scrape".into()).spawn(move || {
+                let _client = client;
+                let _ = answer(stream, &published, Instant::now() + time);
+            });
         }
     })?;
     Ok(bound)
 }
 
+/// What is left until `deadline`, for a socket's timeout.
+fn left(deadline: Instant) -> std::io::Result<Option<Duration>> {
+    match deadline.saturating_duration_since(Instant::now()) {
+        Duration::ZERO => Err(std::io::ErrorKind::TimedOut.into()),
+        d => Ok(Some(d)),
+    }
+}
+
 /// Reads one request and answers it; slow or odd clients get nothing.
-fn answer(mut s: TcpStream, published: &Published) -> std::io::Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
-    s.set_write_timeout(Some(Duration::from_secs(2)))?;
+fn answer(mut s: TcpStream, published: &Published, deadline: Instant) -> std::io::Result<()> {
     let mut req = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+        // A timeout is for one read: without the deadline, a client that
+        // sends a byte now and then would never run into it.
+        s.set_read_timeout(left(deadline)?)?;
         let n = s.read(&mut chunk)?;
         if n == 0 {
             break;
@@ -62,13 +90,20 @@ fn answer(mut s: TcpStream, published: &Published) -> std::io::Result<()> {
     let line = String::from_utf8_lossy(&req);
     let line = line.lines().next().unwrap_or_default();
     let (status, kind, body) = route(line, published);
-    let head = format!(
+    let mut out = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    s.write_all(head.as_bytes())?;
     if !line.starts_with("HEAD ") {
-        s.write_all(body.as_bytes())?;
+        out.push_str(&body);
+    }
+    let mut rest = out.as_bytes();
+    while !rest.is_empty() {
+        s.set_write_timeout(left(deadline)?)?;
+        match s.write(rest)? {
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            n => rest = &rest[n..],
+        }
     }
     Ok(())
 }
@@ -325,5 +360,34 @@ mod tests {
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n") && ok.ends_with("\r\n\r\nkeye_up 1\n"), "{ok}");
         assert!(ok.contains("Content-Length: 10\r\n"), "{ok}");
         assert!(get("/nope").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn a_slow_client_holds_up_nobody_and_is_dropped() {
+        let p = Published::default();
+        p.set("keye_up 1\n".into());
+        let addr = serve_within("127.0.0.1:0".parse().unwrap(), p, Duration::from_millis(600)).unwrap();
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"G").unwrap();
+        let t0 = Instant::now();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.ends_with("keye_up 1\n") && t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
+        // A byte every 50 ms never runs into a read's timeout, but into
+        // the deadline.
+        slow.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let dropped = loop {
+            let _ = slow.write_all(b"x");
+            match slow.read(&mut [0u8; 8]) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                _ => break true,
+            }
+            if t0.elapsed() > Duration::from_secs(10) {
+                break false;
+            }
+        };
+        assert!(dropped, "still connected after {:?}", t0.elapsed());
     }
 }

@@ -3,7 +3,8 @@
 //! parsing the panels use. It proves the kernel offsets, the hooks and the
 //! decoding on the running kernel, which loading alone does not.
 //!
-//! It starts `sh` and `sleep`, moves data over loopback TCP and UDP, sends
+//! It starts `sh` and `sleep`, runs a copy of `true` in a temp folder by a
+//! relative path, moves data over loopback TCP and UDP, sends
 //! one DNS question to a loopback address where nothing answers, and
 //! writes, syncs and deletes a 1 MiB file in /var/tmp. For the detection
 //! hooks it writes in a temp folder it watches, attaches to its own
@@ -60,6 +61,7 @@ pub fn run(live: &mut Live, out: &mut String) -> bool {
     let _ = writeln!(out, "           writes in a temp folder, ptraces its own child, runs true as nobody");
     let mut r = Report { out, ok: true };
     processes(live, &mut r);
+    relative(live, &mut r);
     tcp(live, &mut r);
     udp(live, &mut r, false);
     udp(live, &mut r, true);
@@ -148,6 +150,46 @@ fn files(live: &mut Live, r: &mut Report) {
                 format!("{name}: level {level}, inodes {inos:?}, names {names:?}; expected 1, {ino} and {folder}"),
             ),
         }
+    }
+}
+
+/// A program run as `./name` that is gone, with its `/proc` entry, before
+/// its event is read: the folder can only come from the kernel.
+fn relative(live: &mut Live, r: &mut Report) {
+    if !live.has("sched_process_exec") {
+        return r.line(None, "relative", "sched_process_exec is not attached");
+    }
+    // Two folders down, so there are names to walk.
+    let top = std::env::temp_dir().join(format!("keye-check-run-{}", me()));
+    let _ = std::fs::remove_dir_all(&top);
+    let made = std::fs::create_dir_all(top.join("a/b"))
+        .and_then(|()| std::fs::copy("/bin/true", top.join("a/b/run")))
+        .and_then(|_| top.join("a/b").canonicalize());
+    let dir = match made {
+        Ok(d) => d,
+        Err(e) => return r.line(None, "relative", format!("could not copy true to {}: {e}", top.display())),
+    };
+    live.drain(|_| {});
+    let child = Command::new("./run").current_dir(&dir).spawn().and_then(|mut c| {
+        let pid = c.id();
+        c.wait().map(|_| pid)
+    });
+    let events = sec_events(live);
+    let _ = std::fs::remove_dir_all(&top);
+    let pid = match child {
+        Ok(p) => p,
+        // A noexec /tmp, say.
+        Err(e) => return r.line(None, "relative", format!("could not run {}/run: {e}", dir.display())),
+    };
+    let want = dir.join("run").display().to_string();
+    let seen = events.into_iter().find_map(|e| match e {
+        SecEvent::Exec { pid: p, file, .. } if p == pid => Some(file),
+        _ => None,
+    });
+    match seen {
+        Some(f) if f == want => r.line(Some(true), "relative", format!("./run seen as {f}")),
+        Some(f) => r.line(Some(false), "relative", format!("./run seen as {f}, expected {want}")),
+        None => r.line(Some(false), "relative", format!("no exec event for {want}")),
     }
 }
 

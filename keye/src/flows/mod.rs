@@ -751,6 +751,64 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// Bytes from the network must never make a parser panic: that would end
+    /// kEye. The same inputs every run; `KEYE_FUZZ=<count>` tries more.
+    #[test]
+    fn no_bytes_make_the_parsers_panic() {
+        let mut ssh = b"SSH-2.0-OpenSSH_9.9\r\n".to_vec();
+        ssh.extend(ssh::tests::kexinit_bytes(["a,b", "c", "d", "e", "f", "g"]));
+        // A question, and an answer with an A record and a CNAME.
+        let mut dns = vec![0, 1, 0x81, 0, 0, 1, 0, 2, 0, 0, 0, 0, 3, b'a', b'b', b'c', 0, 0, 1, 0, 1];
+        dns.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 192, 0, 2, 1]);
+        dns.extend([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 2, 0xc0, 12]);
+        let seeds = [
+            tls::tests::client_hello_bytes("github.com", &["h2", "http/1.1"], &[(0x2b, &[2, 3, 4]), (0xfe0d, &[1])]),
+            tls::tests::server_hello_bytes(0x0303, 0x1301, Some(0x0304)),
+            vec![22, 3, 1, 0, 0, 0, 0, 0, 0],
+            ssh,
+            dns,
+            b"GET /x HTTP/1.1\r\nHost: example.org:80\r\n\r\n".to_vec(),
+            b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}".to_vec(),
+        ];
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 16) as usize % n
+        };
+        let count = std::env::var("KEYE_FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(200_000);
+        let ports = [22, 53, 80, 443, 3333, 5432, 50_000];
+        let now = Instant::now();
+        let mut t = FlowTracker::default();
+        for i in 0..count {
+            if i % 500 == 0 {
+                t = FlowTracker::default();
+            }
+            let mut d = seeds[rnd(seeds.len())].clone();
+            for _ in 0..rnd(6) {
+                let at = rnd(d.len());
+                d[at] = rnd(256) as u8;
+            }
+            if rnd(3) == 0 {
+                d.truncate(rnd(d.len()) + 1);
+            }
+            let at = |port: usize| SocketAddr::from(([10, 0, 0, 1], ports[port]));
+            let mut rec = record(rnd(20) as u64, rnd(2) == 0, at(rnd(7)), at(rnd(7)), &d);
+            if rnd(4) == 0 {
+                rec = udp(rec);
+            }
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                t.sample(&rec, now, 0, 0);
+                // Whatever the ports said, every parser gets them.
+                let _ = (tls::client_hello(&d), tls::server_hello(&d), ssh::banner(&d), ssh::kexinit(&d));
+                let _ = (dns::parse(&d, false), dns::parse(&d, true));
+                let _ = (detect::http_host(&d), detect::stratum_method(&d), detect::by_bytes(&d, i % 2 == 0, 443));
+            }));
+            assert!(ok.is_ok(), "input {i} panics: {d:02x?}");
+        }
+    }
+
     #[test]
     fn a_tls_connection_gets_its_name_and_cipher() {
         let mut t = FlowTracker::default();

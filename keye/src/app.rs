@@ -450,6 +450,15 @@ impl App {
         self.recorder.as_ref().filter(|r| r.error.is_none()).map(|r| r.shown.as_str())
     }
 
+    /// The open alerts the last sample raised, oldest first. Unlike the
+    /// alerts screen's list, all of them.
+    pub fn new_alerts(&self) -> &[crate::state::Alert] {
+        match &self.source {
+            Source::Live(c) => c.new_alerts(),
+            _ => &[],
+        }
+    }
+
     /// Why recording stopped, once.
     pub fn take_record_error(&mut self) -> Option<String> {
         if self.record_error_said {
@@ -1191,7 +1200,7 @@ impl App {
             self.flash("no home directory for keye.toml");
             return;
         };
-        match crate::detect::allow::write(&path, entry) {
+        match crate::detect::allow::write(&path, self.config_path.is_some(), entry) {
             Ok(()) => {
                 self.reload();
                 self.flash(format!("allowlisted {} in {}", entry.describe(), config::tilde(&path)));
@@ -1615,7 +1624,7 @@ impl App {
             self.flash(format!("theme: {} until kEye quits: no home directory for keye.toml", name.key()));
             return;
         };
-        match config::edit(&path, |text| config::set_theme(text, name)) {
+        match config::edit(&path, self.config_path.is_some(), |text| config::set_theme(text, name)) {
             Ok(()) => {
                 // So R doesn't take the saved theme for a change of the file's.
                 self.config.cfg.ui.theme = name;

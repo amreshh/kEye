@@ -108,6 +108,11 @@ impl Collector {
         }
     }
 
+    /// The open alerts the last sample raised, oldest first.
+    pub fn new_alerts(&self) -> &[crate::state::Alert] {
+        self.engine.new_alerts()
+    }
+
     /// Applies keye.toml: detection rules, sources, the allowlist.
     pub fn configure(&mut self, loaded: &crate::config::Loaded) {
         self.engine.configure(loaded);

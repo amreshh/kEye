@@ -241,9 +241,9 @@ fn value_end(lines: &[&str], k: usize) -> usize {
 }
 
 /// Adds `entry` to the config file at `path`, creating it if needed.
-/// Under sudo a new file goes to the invoking user.
-pub fn write(path: &Path, entry: &Entry) -> Result<(), String> {
-    config::edit(path, |text| add_to(text, entry))
+/// `named`: it is the one `--config` names (see [`config::edit`]).
+pub fn write(path: &Path, named: bool, entry: &Entry) -> Result<(), String> {
+    config::edit(path, named, |text| add_to(text, entry))
 }
 
 #[cfg(test)]
@@ -318,7 +318,7 @@ mod tests {
     fn writes_the_file() {
         let dir = std::env::temp_dir().join(format!("keye-allow-{}", std::process::id()));
         let path = dir.join("sub/keye.toml");
-        write(&path, &Entry::Rule("miner-pattern".into())).unwrap();
+        write(&path, false, &Entry::Rule("miner-pattern".into())).unwrap();
         let cfg = config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(cfg.detection.allowlist.rules, ["miner-pattern"]);
         let _ = std::fs::remove_dir_all(&dir);

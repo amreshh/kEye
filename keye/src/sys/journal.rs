@@ -18,6 +18,10 @@ pub struct Line {
     pub usec: u64,
     pub ident: String,
     pub pid: Option<u32>,
+    /// Whether the kernel says root sent it. Otherwise the name of the
+    /// program is only as good as its binary's path, which a user can fake
+    /// in a mount namespace of their own.
+    pub by_root: bool,
     pub message: String,
 }
 
@@ -372,7 +376,7 @@ impl JFile {
         Ok(())
     }
 
-    /// The entry's MESSAGE and _PID.
+    /// The entry's MESSAGE and _PID, if `ident` really wrote it.
     fn line(&self, entry: u64, ident: &str) -> Option<Line> {
         let (kind, _, size) = self.object(entry)?;
         if kind != OBJECT_ENTRY || size < 64 {
@@ -383,6 +387,8 @@ impl JFile {
         let item = if self.compact { 4 } else { 16 };
         let mut message = None;
         let mut pid = None;
+        let mut uid = None;
+        let mut exe = None;
         let mut at = 64;
         while at + item <= e.len() {
             let off = if self.compact { u64::from(le32(&e, at)) } else { le64(&e, at) };
@@ -398,13 +404,51 @@ impl JFile {
                 message = Some(String::from_utf8_lossy(m).into_owned());
             } else if let Some(v) = p.strip_prefix(b"_PID=") {
                 pid = std::str::from_utf8(v).ok().and_then(|s| s.parse().ok());
+            } else if let Some(v) = p.strip_prefix(b"_UID=") {
+                uid = std::str::from_utf8(v).ok().and_then(|s| s.parse().ok());
+            } else if let Some(v) = p.strip_prefix(b"_EXE=") {
+                exe = Some(String::from_utf8_lossy(v).into_owned());
             }
-            if message.is_some() && pid.is_some() {
+            if message.is_some() && pid.is_some() && uid.is_some() && exe.is_some() {
                 break;
             }
         }
-        Some(Line { usec, ident: ident.to_string(), pid, message: message? })
+        if !genuine(ident, uid, exe.as_deref()) {
+            return None;
+        }
+        Some(Line { usec, ident: ident.to_string(), pid, by_root: uid == Some(0), message: message? })
     }
+}
+
+/// Whether the program `ident` names wrote an entry. Any user can log under
+/// any name (`logger -t sshd`), so this goes by what journald itself adds:
+/// the sender's user, which the kernel tells it, and its binary.
+///
+/// sshd logs logins as root. sudo and pkexec log as the user who runs them,
+/// so for those it is the binary. A line whose sender was gone before
+/// journald looked has none, and only root's is believed then: a forger can
+/// be quick on purpose.
+fn genuine(ident: &str, uid: Option<u32>, exe: Option<&str>) -> bool {
+    if uid == Some(0) {
+        return true;
+    }
+    exe.is_some_and(|e| is_program(ident, e))
+}
+
+/// Whether `exe` is the setuid program that logs as `ident`, where only
+/// root installs programs.
+pub fn is_program(ident: &str, exe: &str) -> bool {
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    let name = exe.rsplit('/').next().unwrap_or(exe);
+    // sudo-rs next to another sudo is `sudo-rs`, and the other `sudo.ws`.
+    let known = match ident {
+        "sudo" => matches!(name, "sudo" | "sudo-rs" | "sudo.ws"),
+        "su" => matches!(name, "su" | "su-rs"),
+        "pkexec" => name == "pkexec",
+        _ => false,
+    };
+    const DIRS: &[&str] = &["/usr/", "/bin/", "/sbin/", "/nix/store/", "/gnu/store/", "/run/wrappers/"];
+    known && DIRS.iter().any(|d| exe.starts_with(d))
 }
 
 /// SipHash-2-4, as journal files with a keyed hash use it.
@@ -667,12 +711,13 @@ mod tests {
         let mut b = Builder::new(compact, keyed);
         let sshd = b.data(b"SYSLOG_IDENTIFIER=sshd");
         let other = b.data(b"SYSLOG_IDENTIFIER=cron");
+        let root = b.data(b"_UID=0");
         let mut n = 0;
         for i in 0..9u64 {
             let msg =
                 b.data(format!("MESSAGE=Failed password for root from 203.0.113.{i} port 4{i}000 ssh2").as_bytes());
             let pid = b.data(format!("_PID={}", 900 + i).as_bytes());
-            b.entry(1_000_000 * (i + 1), &[pid, sshd, msg]);
+            b.entry(1_000_000 * (i + 1), &[pid, sshd, msg, root]);
             n += 1;
             let noise = b.data(format!("MESSAGE=cron job {i}").as_bytes());
             b.entry(1_000_000 * (i + 1) + 1, &[other, noise]);
@@ -703,6 +748,35 @@ mod tests {
             assert!(j.poll().is_empty(), "nothing new");
             let _ = std::fs::remove_dir_all(p);
         }
+    }
+
+    #[test]
+    fn lines_another_program_forged_are_left_out() {
+        let mut b = Builder::new(true, true);
+        let (user, root) = (b.data(b"_UID=1000"), b.data(b"_UID=0"));
+        let exe = |b: &mut Builder, e: &str| b.data(format!("_EXE={e}").as_bytes());
+        let (logger, sudo, own) =
+            (exe(&mut b, "/usr/bin/logger"), exe(&mut b, "/usr/bin/sudo"), exe(&mut b, "/home/dev/sudo"));
+        let (as_sshd, as_sudo) = (b.data(b"SYSLOG_IDENTIFIER=sshd"), b.data(b"SYSLOG_IDENTIFIER=sudo"));
+        let entries: [(&str, Vec<u64>); 7] = [
+            ("sshd's own", vec![as_sshd, root]),
+            ("logger -t sshd", vec![as_sshd, user, logger]),
+            ("logger -t sudo", vec![as_sudo, user, logger]),
+            ("sudo's own", vec![as_sudo, user, sudo]),
+            ("a sudo in a home", vec![as_sudo, user, own]),
+            ("gone before journald looked", vec![as_sudo, user]),
+            ("no sender", vec![as_sshd]),
+        ];
+        for (i, (msg, fields)) in entries.iter().enumerate() {
+            let m = b.data(format!("MESSAGE={msg}").as_bytes());
+            b.entry(1_000_000 * (i as u64 + 1), &[&[m][..], fields].concat());
+        }
+        let p = write("forged", &b.b);
+        let lines = Journal::in_dir(Some(p.clone()), &["sshd", "sudo"], 0).poll();
+        assert_eq!(lines.iter().map(|l| l.message.as_str()).collect::<Vec<_>>(), ["sshd's own", "sudo's own"]);
+        assert!(genuine("sudo", Some(1000), Some("/usr/bin/sudo (deleted)")), "sudo upgraded while it ran");
+        assert!(!genuine("sshd", Some(1000), Some("/usr/bin/sshd")), "sshd logs logins as root");
+        let _ = std::fs::remove_dir_all(p);
     }
 
     #[test]

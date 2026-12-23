@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::state::BaselineInfo;
+use crate::write;
 
 const DAY: i64 = 86_400;
 /// How often a changed baseline is written.
@@ -77,7 +78,9 @@ impl Baseline {
                         self.started = t.min(now);
                     }
                 }
-                "bin" => {
+                // Earlier versions also learned names like `./x`, which say
+                // nothing about which program it is.
+                "bin" if rest.starts_with('/') => {
                     self.binaries.insert(rest.to_string());
                 }
                 "port" => {
@@ -213,14 +216,16 @@ pub fn default_path() -> Option<PathBuf> {
     crate::reports::dir().and_then(|d| d.parent().map(|p| p.join("baseline.txt")))
 }
 
-/// Writes through a temporary file, so a crash never leaves half a file.
+/// Writes `path`, and makes its folder, as the invoking user; a crash
+/// never leaves half a file.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder")?;
-    crate::reports::create_dirs(dir)?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    crate::reports::give_to_invoker(&tmp);
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    write::as_invoker(|| {
+        std::fs::create_dir_all(dir)?;
+        write::replace(path, text, None)
+    })
+    .and_then(|r| r)
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -228,6 +233,29 @@ mod tests {
     use super::*;
 
     const T0: i64 = 1_797_000_000;
+
+    #[test]
+    #[ignore = "needs sudo"]
+    fn as_root_planted_symlinks_lead_nowhere() {
+        let s = write::tests::Sudo::new("baseline");
+        // The name earlier versions wrote through.
+        s.plant("baseline.tmp", &s.root.join("secret"));
+        let path = s.user.join("baseline.txt");
+        write_atomic(&path, "x").unwrap();
+        assert_eq!(s.owner(&path), s.ids);
+        // The file, and its folder, as symlinks into root's.
+        s.plant("b.txt", &s.root.join("secret"));
+        write_atomic(&s.user.join("b.txt"), "x").unwrap();
+        s.plant("state", &s.root);
+        assert!(write_atomic(&s.user.join("state/baseline.txt"), "x").is_err());
+        assert!(write_atomic(&s.user.join("state/new/baseline.txt"), "x").is_err());
+        assert!(crate::reports::save_in(&s.user.join("state"), "r.txt", "x").is_err());
+        s.assert_untouched();
+        let new = s.user.join("a/b/baseline.txt");
+        write_atomic(&new, "x").unwrap();
+        assert_eq!(s.owner(&s.user.join("a")), s.ids);
+        assert_eq!(s.owner(&new), s.ids);
+    }
 
     #[test]
     fn learns_then_alerts_once() {

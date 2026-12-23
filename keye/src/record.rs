@@ -8,13 +8,18 @@
 //! one write, so a recording cut short by a crash or a full disk still
 //! plays up to its last whole frame.
 //!
-//! The format is kEye's own snapshot, so a recording plays in the kEye
-//! version that made it; another version says so instead of guessing.
+//! The format is kEye's own snapshot, whose fields the file does not name:
+//! read with other fields it would be nonsense. So [`FORMAT`] goes up
+//! whenever the snapshot's layout changes (a test sees to it), and a
+//! recording plays in every kEye with its format.
+//!
+//! `--daemon` records for as long as it runs: after a restart it goes on in
+//! the same file, and a full file moves to `FILE.1` ([`Recorder::keep`]).
 
 use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -22,9 +27,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::history::{History, Ring};
 use crate::state::Snapshot;
+use crate::write;
 
-/// The file's first bytes; the last is the format's number.
-const MAGIC: &[u8; 8] = b"KEYEREC\x01";
+/// The file's first bytes; [`FORMAT`] follows.
+const MAGIC: &[u8; 7] = b"KEYEREC";
+/// The layout of the frames, which is the snapshot's.
+const FORMAT: u8 = 1;
 /// Deflate level: fast, and most of what the higher ones save.
 const LEVEL: u8 = 3;
 /// The most a frame may inflate to; anything bigger is not kEye's.
@@ -178,11 +186,21 @@ fn encode(snap: &Snapshot) -> Result<Vec<u8>, String> {
 fn decode(payload: &[u8]) -> Result<Snapshot, String> {
     let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(payload, MAX_FRAME)
         .map_err(|e| format!("a damaged frame ({e:?})"))?;
-    postcard::from_bytes(&raw).map_err(|e| format!("a frame kEye cannot read ({e})"))
+    match postcard::take_from_bytes(&raw) {
+        Ok((snap, [])) => Ok(snap),
+        Ok((_, more)) => Err(format!("a frame kEye cannot read ({} bytes too many)", more.len())),
+        Err(e) => Err(format!("a frame kEye cannot read ({e})")),
+    }
 }
 
 pub struct Recorder {
     file: File,
+    path: PathBuf,
+    /// Whether the path took root's access (see [`Recorder::access`]).
+    root: bool,
+    header: Header,
+    /// The most a file may hold before the next one is started.
+    part: Option<u64>,
     /// The path as shown: `~/keye.rec`.
     pub shown: String,
     pub frames: u64,
@@ -191,33 +209,137 @@ pub struct Recorder {
     pub error: Option<String>,
 }
 
+/// Files `--daemon` keeps: `FILE`, and the earlier `FILE.1` to `FILE.3`.
+const PARTS: u64 = 4;
+
+/// What there is at the path a daemon records to.
+enum Existing {
+    None,
+    /// An empty file: kEye was cut off before the header reached the disk.
+    Empty(File),
+    /// A recording to go on with, ready to be written to at its end.
+    Usable(File, Scan),
+    /// A recording of another format, interval or machine.
+    Other,
+}
+
 impl Recorder {
     /// Starts a new recording at `path`; an existing file is left alone.
     pub fn create(path: &Path, interval: Duration, host: &str) -> Result<Self, String> {
-        let shown = crate::config::tilde(path);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            // Snapshots hold command lines: only the owner reads them.
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => format!("{shown} exists: kEye does not record over a file"),
-                _ => format!("{shown}: {e}"),
-            })?;
-        crate::reports::give_to_invoker(path);
-        let header = Header {
+        Self::start(path, Self::header(interval, host), None)
+    }
+
+    /// Records to `path` for as long as it runs, and again after a
+    /// restart: a recording that is there is continued, or moved to
+    /// `path.1` when it can't be. With a `limit` the files together stay
+    /// within it, the oldest deleted first.
+    pub fn keep(path: &Path, interval: Duration, host: &str, limit: Option<u64>) -> Result<Self, String> {
+        let header = Self::header(interval, host);
+        let part = limit.map(|l| l / PARTS);
+        let (found, root) = write::as_invoker_or_root(|| Self::existing(path, &header))
+            .map_err(|e| format!("{}: {e}", crate::config::tilde(path)))?;
+        match found? {
+            Existing::None => Self::start(path, header, part),
+            Existing::Empty(file) => Self::with_header(file, path, root, header, part),
+            Existing::Usable(file, scan) => Ok(Recorder {
+                file,
+                path: path.to_path_buf(),
+                root,
+                header: scan.header,
+                part,
+                shown: crate::config::tilde(path),
+                frames: scan.frames.len() as u64,
+                bytes: scan.end,
+                error: None,
+            }),
+            Existing::Other => {
+                Self::access(root, || move_on(path))?;
+                Self::start(path, header, part)
+            }
+        }
+    }
+
+    fn header(interval: Duration, host: &str) -> Header {
+        Header {
             version: crate::ui::VERSION.to_string(),
             interval_ms: interval.as_millis() as u64,
             host: host.to_string(),
             started: crate::fmt::now_epoch(),
+        }
+    }
+
+    /// Looks at what is at `path`. The outer error is the file's, the
+    /// inner one says why kEye won't record there.
+    fn existing(path: &Path, header: &Header) -> io::Result<Result<Existing, String>> {
+        let shown = crate::config::tilde(path);
+        let opened =
+            File::options().read(true).write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path);
+        let mut file = match opened {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Ok(Existing::None)),
+            r => r?,
         };
+        if !file.metadata()?.is_file() {
+            return Ok(Err(format!("{shown} is not a file")));
+        }
+        if let Err(e) = lock(&file, &shown) {
+            return Ok(Err(e));
+        }
+        if file.metadata()?.len() == 0 {
+            return Ok(Ok(Existing::Empty(file)));
+        }
+        let scan = match scan(&mut file, &shown) {
+            Ok(s) if s.header.interval_ms == header.interval_ms && s.header.host == header.host => s,
+            Ok(_) | Err(Unreadable::Recording(_)) => return Ok(Ok(Existing::Other)),
+            Err(Unreadable::NotOurs(e)) => return Ok(Err(format!("{e}: kEye does not record over it"))),
+        };
+        // A frame that a crash cut short would hide the ones after it.
+        file.set_len(scan.end)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(Ok(Existing::Usable(file, scan)))
+    }
+
+    /// Runs `f` as the invoking user, or as root when that is what the
+    /// path took: a system folder that the command line names.
+    fn access<T: Send>(root: bool, f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+        if root { f() } else { write::as_invoker(f).map_err(|e| e.to_string())? }
+    }
+
+    /// A new file at `path`, with its header.
+    fn start(path: &Path, header: Header, part: Option<u64>) -> Result<Self, String> {
+        let shown = crate::config::tilde(path);
+        let (file, root) = write::as_invoker_or_root(|| {
+            // Snapshots hold command lines: only the owner reads them.
+            File::options().read(true).write(true).create_new(true).mode(0o600).open(path)
+        })
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => format!("{shown} exists: kEye does not record over a file"),
+            _ => format!("{shown}: {e}"),
+        })?;
+        lock(&file, &shown)?;
+        Self::with_header(file, path, root, header, part)
+    }
+
+    /// A recording in `file`, which is empty and at `path`.
+    fn with_header(mut file: File, path: &Path, root: bool, header: Header, part: Option<u64>) -> Result<Self, String> {
+        let shown = crate::config::tilde(path);
         let h = postcard::to_allocvec(&header).map_err(|e| e.to_string())?;
         let mut out = MAGIC.to_vec();
+        out.push(FORMAT);
         out.extend_from_slice(&(h.len() as u32).to_le_bytes());
         out.extend_from_slice(&h);
         file.write_all(&out).map_err(|e| format!("{shown}: {e}"))?;
-        Ok(Recorder { file, shown, frames: 0, bytes: out.len() as u64, error: None })
+        let bytes = out.len() as u64;
+        Ok(Recorder { file, path: path.to_path_buf(), root, header, part, shown, frames: 0, bytes, error: None })
+    }
+
+    /// Moves the full file to `path.1` and starts the next.
+    fn next_part(&mut self) -> Result<(), String> {
+        let (path, root) = (self.path.clone(), self.root);
+        Self::access(root, || move_on(&path))?;
+        let header =
+            Header { started: crate::fmt::now_epoch(), version: crate::ui::VERSION.into(), ..self.header.clone() };
+        *self = Self::start(&path, header, self.part)?;
+        Ok(())
     }
 
     /// Appends the sample taken at `epoch`.
@@ -236,6 +358,13 @@ impl Recorder {
         frame.extend_from_slice(&(payload.len() as u32 + 8).to_le_bytes());
         frame.extend_from_slice(&epoch.to_le_bytes());
         frame.extend_from_slice(&payload);
+        if self.frames > 0
+            && self.part.is_some_and(|p| self.bytes + frame.len() as u64 > p)
+            && let Err(e) = self.next_part()
+        {
+            self.error = Some(e);
+            return;
+        }
         match self.file.write_all(&frame) {
             Ok(()) => {
                 self.frames += 1;
@@ -265,51 +394,121 @@ pub struct Player {
     pub pos: usize,
 }
 
+/// Why a file can't be read as a recording.
+enum Unreadable {
+    /// It is something else.
+    NotOurs(String),
+    /// It is a recording, of another format or damaged.
+    Recording(String),
+}
+
+impl Unreadable {
+    fn text(self) -> String {
+        match self {
+            Unreadable::NotOurs(e) | Unreadable::Recording(e) => e,
+        }
+    }
+}
+
+/// A recording's header, its whole frames, and where the last one ends.
+struct Scan {
+    header: Header,
+    frames: Vec<Frame>,
+    end: u64,
+}
+
+fn scan(file: &mut File, shown: &str) -> Result<Scan, Unreadable> {
+    use Unreadable::{NotOurs, Recording};
+    let io = |e: io::Error| Recording(format!("{shown}: {e}"));
+    let size = file.metadata().map_err(io)?.len();
+    let mut magic = [0u8; 8];
+    let ours = file.read_exact(&mut magic).is_ok() && magic[..7] == MAGIC[..];
+    if !ours {
+        return Err(NotOurs(format!("{shown} is not a kEye recording")));
+    }
+    let mut len = [0u8; 4];
+    file.read_exact(&mut len).map_err(|_| Recording(format!("{shown} is cut short")))?;
+    let hlen = u32::from_le_bytes(len) as usize;
+    if hlen > 4096 {
+        return Err(Recording(format!("{shown} has a damaged header")));
+    }
+    let mut h = vec![0u8; hlen];
+    file.read_exact(&mut h).map_err(|_| Recording(format!("{shown} is cut short")))?;
+    let header = postcard::from_bytes::<Header>(&h);
+    if magic[7] != FORMAT {
+        let by = header.map(|h| format!(" by kEye {}", crate::fmt::sanitize(&h.version))).unwrap_or_default();
+        return Err(Recording(format!(
+            "{shown} was recorded{by} in format {}; kEye {} reads format {FORMAT}: play it with the version that made it",
+            magic[7],
+            crate::ui::VERSION
+        )));
+    }
+    let header = header.map_err(|_| Recording(format!("{shown} has a damaged header")))?;
+    let mut frames = Vec::new();
+    let mut at = 12 + hlen as u64;
+    let mut head = [0u8; 12];
+    // A frame cut short at the end is left out.
+    while at + 12 <= size {
+        file.seek(SeekFrom::Start(at)).map_err(io)?;
+        file.read_exact(&mut head).map_err(io)?;
+        let len = u32::from_le_bytes(head[..4].try_into().unwrap_or_default());
+        let epoch = i64::from_le_bytes(head[4..].try_into().unwrap_or_default());
+        if len < 8 || at + 4 + len as u64 > size {
+            break;
+        }
+        frames.push(Frame { at: at + 12, len: len - 8, epoch });
+        at += 4 + len as u64;
+    }
+    Ok(Scan { header, frames, end: at })
+}
+
+/// Keeps a second kEye from writing to the same file.
+fn lock(file: &File, shown: &str) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: flock on a descriptor that is open; it ends with the file.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!("{shown}: another kEye is recording to it"));
+    }
+    Ok(())
+}
+
+/// Renames `path` to `path.1`, `path.1` to `path.2` and so on, up to the
+/// first number that is free; when none is, the oldest file is replaced.
+fn move_on(path: &Path) -> Result<(), String> {
+    let nth = |n: u64| {
+        let mut p = path.as_os_str().to_owned();
+        if n > 0 {
+            p.push(format!(".{n}"));
+        }
+        PathBuf::from(p)
+    };
+    let last = PARTS - 1;
+    let to = (1..=last).find(|&n| nth(n).symlink_metadata().is_err()).unwrap_or(last);
+    // Only ever a recording: `night.3` may be something else of theirs.
+    let oldest = nth(to);
+    if oldest.symlink_metadata().is_ok() {
+        let mut magic = [0u8; 7];
+        let ours = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&oldest)
+            .and_then(|mut f| f.read_exact(&mut magic));
+        if ours.is_err() || magic != *MAGIC {
+            return Err(format!("{} is in the way and is not a kEye recording", crate::config::tilde(&oldest)));
+        }
+    }
+    for n in (0..to).rev() {
+        std::fs::rename(nth(n), nth(n + 1)).map_err(|e| format!("{}: {e}", crate::config::tilde(&nth(n + 1))))?;
+    }
+    Ok(())
+}
+
 impl Player {
     /// Opens a recording and finds its frames.
     pub fn open(path: &Path) -> Result<Self, String> {
         let shown = crate::config::tilde(path);
         let mut file = File::open(path).map_err(|e| format!("{shown}: {e}"))?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
-        let mut magic = [0u8; 8];
-        file.read_exact(&mut magic).map_err(|_| format!("{shown} is not a kEye recording"))?;
-        if magic[..7] != MAGIC[..7] {
-            return Err(format!("{shown} is not a kEye recording"));
-        }
-        if magic[7] != MAGIC[7] {
-            return Err(format!("{shown} is a recording format this kEye does not read"));
-        }
-        let mut len = [0u8; 4];
-        file.read_exact(&mut len).map_err(|_| format!("{shown} is cut short"))?;
-        let hlen = u32::from_le_bytes(len) as usize;
-        if hlen > 4096 {
-            return Err(format!("{shown} has a damaged header"));
-        }
-        let mut h = vec![0u8; hlen];
-        file.read_exact(&mut h).map_err(|_| format!("{shown} is cut short"))?;
-        let header: Header = postcard::from_bytes(&h).map_err(|_| format!("{shown} has a damaged header"))?;
-        if header.version != crate::ui::VERSION {
-            return Err(format!(
-                "{shown} was recorded by kEye {}; this is {}: play it with that version",
-                header.version,
-                crate::ui::VERSION
-            ));
-        }
-        let mut frames = Vec::new();
-        let mut at = 12 + hlen as u64;
-        let mut head = [0u8; 12];
-        // A frame cut short at the end is left out.
-        while at + 12 <= size {
-            file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
-            file.read_exact(&mut head).map_err(|e| e.to_string())?;
-            let len = u32::from_le_bytes(head[..4].try_into().unwrap_or_default());
-            let epoch = i64::from_le_bytes(head[4..].try_into().unwrap_or_default());
-            if len < 8 || at + 4 + len as u64 > size {
-                break;
-            }
-            frames.push(Frame { at: at + 12, len: len - 8, epoch });
-            at += 4 + len as u64;
-        }
+        let Scan { header, frames, .. } = scan(&mut file, &shown).map_err(Unreadable::text)?;
         if frames.is_empty() {
             return Err(format!("{shown} has no samples"));
         }
@@ -472,8 +671,152 @@ mod tests {
         std::fs::write(&path, b"hello, not a recording").unwrap();
         assert!(Player::open(&path).err().unwrap().contains("not a kEye recording"));
         let mut bad = MAGIC.to_vec();
-        bad[7] = 9;
+        bad.extend([FORMAT + 1, 0, 0, 0, 0]);
         std::fs::write(&path, &bad).unwrap();
         assert!(Player::open(&path).err().unwrap().contains("format"));
+        // A daemon does not take over a file that is not a recording.
+        std::fs::write(&path, b"notes").unwrap();
+        assert!(Recorder::keep(&path, SEC, "box", None).err().unwrap().contains("not a kEye recording"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"notes");
+    }
+
+    const SEC: Duration = Duration::from_secs(1);
+
+    fn epochs(path: &Path) -> Vec<i64> {
+        let p = Player::open(path).unwrap();
+        (0..p.len()).map(|i| p.epoch(i)).collect()
+    }
+
+    /// `path` with `.n` at its end.
+    fn part(path: &Path, n: u32) -> PathBuf {
+        PathBuf::from(format!("{}.{n}", path.display()))
+    }
+
+    #[test]
+    fn another_version_with_this_format_plays() {
+        let path = tmp("version");
+        let mut r =
+            Recorder::start(&path, Header { version: "0.0.9".into(), ..Recorder::header(SEC, "box") }, None).unwrap();
+        r.write(&frame(1), 7);
+        assert_eq!(epochs(&path), [7]);
+        assert_eq!(Player::open(&path).unwrap().header.version, "0.0.9");
+    }
+
+    #[test]
+    fn a_daemon_goes_on_after_a_restart() {
+        let path = tmp("restart");
+        let mut r = Recorder::keep(&path, SEC, "box", None).unwrap();
+        r.write(&frame(1), 1);
+        r.write(&frame(2), 2);
+        assert!(Recorder::keep(&path, SEC, "box", None).err().unwrap().contains("another kEye"));
+        drop(r);
+        // Killed in the middle of a frame.
+        let len = std::fs::metadata(&path).unwrap().len();
+        File::options().write(true).open(&path).unwrap().set_len(len - 10).unwrap();
+        let mut r = Recorder::keep(&path, SEC, "box", None).unwrap();
+        r.write(&frame(3), 3);
+        assert_eq!((r.frames, r.bytes), (2, std::fs::metadata(&path).unwrap().len()));
+        drop(r);
+        assert_eq!(epochs(&path), [1, 3]);
+        let mut snap = Snapshot::default();
+        Player::open(&path).unwrap().seek(1, &mut snap, true).unwrap();
+        assert_eq!(snap.clock, frame(3).clock);
+
+        // Cut off before anything was written: used as if new.
+        let empty = path.with_file_name("empty.keye");
+        std::fs::write(&empty, b"").unwrap();
+        Recorder::keep(&empty, SEC, "box", None).unwrap().write(&frame(9), 9);
+        assert_eq!(epochs(&empty), [9]);
+
+        // Another interval is another recording; the first one is kept.
+        let mut r = Recorder::keep(&path, SEC * 5, "box", None).unwrap();
+        r.write(&frame(4), 4);
+        assert_eq!((epochs(&path), epochs(&part(&path, 1))), (vec![4], vec![1, 3]));
+        drop(r);
+        // So is one in a format this kEye does not read.
+        let mut other = std::fs::read(&path).unwrap();
+        other[7] = FORMAT + 1;
+        std::fs::write(&path, &other).unwrap();
+        let mut r = Recorder::keep(&path, SEC * 5, "box", None).unwrap();
+        r.write(&frame(5), 5);
+        assert_eq!((epochs(&path), epochs(&part(&path, 2))), (vec![5], vec![1, 3]));
+        assert_eq!(std::fs::read(part(&path, 1)).unwrap(), other);
+    }
+
+    #[test]
+    fn a_daemons_files_stay_within_the_limit() {
+        let path = tmp("limit");
+        let frame = frame(1);
+        let limit = 10 * (encode(&frame).unwrap().len() as u64 + 12) + 400;
+        let mut r = Recorder::keep(&path, SEC, "box", Some(limit)).unwrap();
+        for i in 0..30 {
+            r.write(&frame, i);
+        }
+        assert_eq!(r.error, None);
+        assert_eq!((epochs(&path), epochs(&part(&path, 3))), (vec![28, 29], vec![22, 23]));
+        assert!(!part(&path, 4).exists());
+        let all: u64 =
+            std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+        assert!(all <= limit, "{all} > {limit}");
+        // Something else under the oldest one's name is not deleted.
+        std::fs::write(part(&path, 3), "notes").unwrap();
+        r.write(&frame, 30);
+        assert!(r.error.as_deref().unwrap().contains("in the way"), "{:?}", r.error);
+        assert_eq!(std::fs::read(part(&path, 3)).unwrap(), b"notes");
+        assert_eq!(epochs(&path), [28, 29]);
+    }
+
+    #[test]
+    #[ignore = "needs sudo"]
+    fn as_root_recordings_are_the_users_or_stay_roots() {
+        let s = write::tests::Sudo::new("record");
+        let mine = s.user.join("r.keye");
+        Recorder::create(&mine, SEC, "box").unwrap();
+        assert_eq!(s.owner(&mine), s.ids);
+        Recorder::keep(&mine, SEC, "box", None).unwrap();
+        Recorder::keep(&mine, SEC * 2, "box", None).unwrap();
+        assert_eq!(s.owner(&part(&mine, 1)), s.ids);
+        // Planted where kEye records: never followed.
+        s.plant("link.keye", &s.root.join("secret"));
+        s.plant("new.keye", &s.root.join("new"));
+        assert!(Recorder::keep(&s.user.join("link.keye"), SEC, "box", None).is_err());
+        assert!(Recorder::keep(&s.user.join("new.keye"), SEC, "box", None).is_err());
+        assert!(Recorder::create(&s.user.join("new.keye"), SEC, "box").is_err());
+        s.assert_untouched();
+        // A folder of root's that the command line names.
+        let roots = s.root.join("night.keye");
+        Recorder::keep(&roots, SEC, "box", None).unwrap();
+        Recorder::keep(&roots, SEC * 2, "box", None).unwrap();
+        assert_eq!((s.owner(&roots), s.owner(&part(&roots, 1))), ((0, 0), (0, 0)));
+    }
+
+    /// Goes red when the snapshot's layout changes: files recorded before
+    /// can't be read any more, and [`FORMAT`] has to say so.
+    #[test]
+    fn the_format_number_goes_up_with_the_snapshots_layout() {
+        use serde_reflection::{Samples, Tracer, TracerConfig};
+        let mut tracer = Tracer::new(TracerConfig::default());
+        let samples = Samples::new();
+        tracer.trace_type::<Snapshot>(&samples).unwrap();
+        // Of an enum inside, that reaches the first variant only. `registry`
+        // below names the ones missing here.
+        macro_rules! enums {
+            ($($t:ty),* $(,)?) => { $(tracer.trace_type::<$t>(&samples).unwrap();)* };
+        }
+        use crate::state::*;
+        enums!(
+            Scope, TimelineKind, Weight, GroupKind, EncLevel, Mark, Severity, AlertSource, Health, ExitStatus, Probes,
+            Result<u64, String>,
+        );
+        let layout = format!("{:?}", tracer.registry().unwrap());
+        // FNV-1a.
+        let hash =
+            layout.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        assert_eq!(
+            (FORMAT, hash),
+            (1, 0x1aac_f0b9_0f10_b139),
+            "the snapshot changed. If a field was added, removed, moved or changed its type, raise FORMAT; \
+             then put the new pair here. (If something was only renamed, the hash alone is enough.)"
+        );
     }
 }

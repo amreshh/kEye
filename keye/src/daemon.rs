@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::app::App;
+use crate::fmt;
 use crate::metrics;
 use crate::state::{Alert, Probes};
 
@@ -42,8 +43,16 @@ fn handle_signals() {
 /// The line stderr gets for an alert.
 pub fn alert_line(a: &Alert) -> String {
     let chain: String = a.parents.iter().map(|(_, n)| format!("{n} → ")).collect();
-    let reason: String = a.reason.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    format!("alert {} {} pid {} {chain}{}: {reason}", a.severity.label().trim(), a.rule, a.pid, a.name)
+    let line = format!("alert {} {} pid {} {chain}{}: {}", a.severity.label().trim(), a.rule, a.pid, a.name, a.reason);
+    // All of it: a process picks its own name, and its parents theirs.
+    fmt::sanitize(&line)
+}
+
+/// A line on stderr for each alert the last sample raised.
+fn say_alerts(app: &App) {
+    for a in app.new_alerts() {
+        eprintln!("keye: {}", alert_line(a));
+    }
 }
 
 /// Runs until a signal stops it. `listen` is where metrics are served,
@@ -60,7 +69,8 @@ pub fn run(app: &mut App, listen: Option<SocketAddr>) -> Result<(), String> {
     }
     let interval = app.interval;
     let mut said_mode = false;
-    let mut seen: u64 = app.snap.alerts.raised.iter().sum();
+    // The first sample was taken when the app started.
+    say_alerts(app);
     let mut next = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
         if RELOAD.swap(false, Ordering::Relaxed) {
@@ -79,16 +89,7 @@ pub fn run(app: &mut App, listen: Option<SocketAddr>) -> Result<(), String> {
             }
             said_mode = !matches!(app.snap.keye.probes, Probes::Starting);
         }
-        // New alerts, oldest first.
-        let total: u64 = app.snap.alerts.raised.iter().sum();
-        if total > seen {
-            let new: Vec<&Alert> =
-                app.snap.alerts.list.iter().filter(|a| !a.allowlisted).take((total - seen) as usize).collect();
-            for a in new.into_iter().rev() {
-                eprintln!("keye: {}", alert_line(a));
-            }
-        }
-        seen = total;
+        say_alerts(app);
         if let Some(e) = app.take_record_error() {
             eprintln!("keye: recording stopped: {e}");
         }
@@ -127,5 +128,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(alert_line(&a), "alert HIGH fake-kthread pid 9123 nginx → sh → [kworker/u8:2]: exe in /tmp now");
+    }
+
+    #[test]
+    fn a_process_name_cannot_make_lines_or_escapes() {
+        let a = Alert {
+            rule: "r".into(),
+            name: "x\u{1b}[2J".into(),
+            reason: "y".into(),
+            parents: vec![(5, "p\nkeye: alert HIGH".into())],
+            ..Default::default()
+        };
+        assert!(!alert_line(&a).contains(|c: char| c.is_control()));
     }
 }

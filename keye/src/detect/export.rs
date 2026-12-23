@@ -13,6 +13,7 @@ use super::notify::Notifier;
 use crate::config;
 use crate::fmt;
 use crate::state::{Alert, ExportInfo, Severity};
+use crate::write;
 
 /// syslog's `auth` facility.
 const FACILITY_AUTH: u8 = 4;
@@ -141,32 +142,20 @@ impl Jsonl {
 }
 
 /// Opens the log for appending, creating it and its folder. Only its owner
-/// may read it: alerts carry command lines.
+/// may read it: alerts carry command lines. Under sudo this is done as the
+/// invoking user: keye.toml, which names the file, is theirs.
 fn open_log(path: &Path) -> Result<File, String> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-        && !dir.exists()
-    {
-        std::fs::DirBuilder::new().recursive(true).mode(0o750).create(dir).map_err(|e| short_error(&e))?;
-        mine_if_home(dir);
-    }
-    let new = !path.exists();
-    let f =
-        std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path).map_err(|e| short_error(&e))?;
-    if new {
-        mine_if_home(path);
-    }
-    Ok(f)
-}
-
-/// Under sudo, a file kEye makes in the user's home is theirs.
-fn mine_if_home(path: &Path) {
-    if let Some(home) = crate::users::home_dir()
-        && path.starts_with(&home)
-        && let Some((uid, gid)) = crate::users::invoking_ids()
-    {
-        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-    }
+    write::as_invoker(|| {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+            && !dir.exists()
+        {
+            std::fs::DirBuilder::new().recursive(true).mode(0o750).create(dir)?;
+        }
+        std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)
+    })
+    .and_then(|r| r)
+    .map_err(|e| short_error(&e))
 }
 
 fn short_error(e: &std::io::Error) -> String {
@@ -256,22 +245,46 @@ pub fn syslog_line(a: &Alert, keye_pid: u32) -> String {
     };
     let pri = FACILITY_AUTH * 8 + level;
     let technique = a.technique.as_deref().map(|t| format!(" [{t}]")).unwrap_or_default();
-    // One line: syslog has no use for control characters.
-    let reason: String = a.reason.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    format!(
-        "<{pri}>{} keye[{keye_pid}]: {} {}{technique} pid {} ({}): {reason}",
+    // One line: syslog has no use for control characters, and a process
+    // picks its own name.
+    fmt::sanitize(&format!(
+        "<{pri}>{} keye[{keye_pid}]: {} {}{technique} pid {} ({}): {}",
         fmt::syslog_time(a.epoch),
         severity_name(a.severity).to_uppercase(),
         a.rule,
         a.pid,
-        a.name
-    )
+        a.name,
+        a.reason
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::AlertSource;
+
+    #[test]
+    fn a_process_name_cannot_make_syslog_lines() {
+        let a = Alert { name: "x\u{1b}[2J\n<34>fake".into(), ..alert() };
+        assert!(!syslog_line(&a, 1).contains(|c: char| c.is_control()));
+    }
+
+    #[test]
+    #[ignore = "needs sudo"]
+    fn as_root_the_log_is_the_users() {
+        let s = write::tests::Sudo::new("log");
+        s.plant("dangling.jsonl", &s.root.join("new"));
+        s.plant("over.jsonl", &s.root.join("secret"));
+        s.plant("dir", &s.root);
+        for p in ["dangling.jsonl", "over.jsonl", "dir/a.jsonl", "dir/new/a.jsonl"] {
+            assert_eq!(open_log(&s.user.join(p)).err().as_deref(), Some("permission denied"), "{p}");
+        }
+        assert!(open_log(&s.root.join("named.jsonl")).is_err(), "keye.toml can't point root at a file");
+        s.assert_untouched();
+        let log = s.user.join("logs/alerts.jsonl");
+        open_log(&log).unwrap();
+        assert_eq!(s.owner(&log), s.ids);
+    }
 
     fn alert() -> Alert {
         Alert {

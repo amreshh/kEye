@@ -11,6 +11,7 @@ mod config;
 mod daemon;
 mod demo;
 mod detect;
+mod execpath;
 mod features;
 mod flows;
 mod fmt;
@@ -23,6 +24,7 @@ mod sys;
 mod theme;
 mod ui;
 mod users;
+mod write;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -48,7 +50,12 @@ usage: keye [options]
       --check           load the eBPF programs, report what works, exit
       --bench[=SECS]    measure kEye's own CPU and memory for SECS
                         (default 30) without the UI; exits 1 over budget
-      --record FILE     keep every sample in FILE, to play back later
+      --record FILE     keep every sample in FILE, to play back later; with
+                        --daemon, go on in FILE after a restart
+      --record-limit SIZE
+                        the most --daemon's recordings may take, like 500M
+                        (default 2G; \"off\" for no limit): full files become
+                        FILE.1 to FILE.3, then the oldest is deleted
       --replay FILE     play a recording: every screen, as it was;
                         [ ] step a sample, {{ }} a minute, p pauses
       --daemon          run without the screen: detection, alert export
@@ -82,6 +89,8 @@ enum Mode {
 #[derive(Default)]
 struct Files {
     record: Option<PathBuf>,
+    /// The most a daemon's recordings may take, in bytes.
+    record_limit: Option<u64>,
     replay: Option<PathBuf>,
 }
 
@@ -98,6 +107,7 @@ fn parse_args() -> Result<Option<(Options, Mode, Files)>, String> {
     let mut files = Files::default();
     let mut daemon = false;
     let mut listen: Option<String> = None;
+    let mut limit: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (flag, inline) = match a.split_once('=') {
@@ -144,6 +154,7 @@ fn parse_args() -> Result<Option<(Options, Mode, Files)>, String> {
             }
             "--config" => opts.config_path = Some(PathBuf::from(value(&flag)?)),
             "--record" => files.record = Some(PathBuf::from(value(&flag)?)),
+            "--record-limit" => limit = Some(value(&flag)?),
             "--replay" => files.replay = Some(PathBuf::from(value(&flag)?)),
             "--daemon" => daemon = true,
             "--listen" => listen = Some(value(&flag)?),
@@ -156,6 +167,10 @@ fn parse_args() -> Result<Option<(Options, Mode, Files)>, String> {
     if listen.is_some() && !daemon {
         return Err("--listen is for --daemon".into());
     }
+    if limit.is_some() && !(daemon && files.record.is_some()) {
+        return Err("--record-limit is for --daemon with --record".into());
+    }
+    files.record_limit = parse_limit(limit.as_deref().unwrap_or(RECORD_LIMIT))?;
     if daemon {
         if matches!(mode, Mode::Bench(_)) {
             return Err("--bench and --daemon: pick one".into());
@@ -185,6 +200,25 @@ fn parse_args() -> Result<Option<(Options, Mode, Files)>, String> {
         }
     }
     Ok(Some((opts, mode, files)))
+}
+
+/// `--record-limit` when it isn't given: most of a day at 1 s.
+const RECORD_LIMIT: &str = "2G";
+
+/// `500M` or `2G` in bytes; `None` for `off`.
+fn parse_limit(s: &str) -> Result<Option<u64>, String> {
+    if matches!(s, "off" | "none") {
+        return Ok(None);
+    }
+    let bytes = s
+        .strip_suffix(['M', 'G'])
+        .and_then(|n| n.parse::<u64>().ok())
+        .and_then(|n| n.checked_mul(if s.ends_with('G') { 1 << 30 } else { 1 << 20 }));
+    match bytes {
+        Some(b) if b >= 10 << 20 => Ok(Some(b)),
+        Some(_) => Err(format!("--record-limit must be at least 10M, got {s}")),
+        None => Err(format!("--record-limit wants a size like 500M or 2G, or off; got {s}")),
+    }
 }
 
 /// Puts `text` on the clipboard through the terminal (OSC 52): it works
@@ -264,7 +298,12 @@ fn main() -> ExitCode {
     }
     if let Some(p) = &files.record {
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-        match record::Recorder::create(p, opts.interval, host.trim()) {
+        let recorder = if matches!(mode, Mode::Daemon(_)) {
+            record::Recorder::keep(p, opts.interval, host.trim(), files.record_limit)
+        } else {
+            record::Recorder::create(p, opts.interval, host.trim())
+        };
+        match recorder {
             Ok(r) => opts.record = Some(r),
             Err(e) => {
                 eprintln!("keye: {e}");
@@ -297,6 +336,21 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("keye: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_limits() {
+        assert_eq!(parse_limit("500M"), Ok(Some(500 << 20)));
+        assert_eq!(parse_limit(RECORD_LIMIT), Ok(Some(2 << 30)));
+        assert_eq!(parse_limit("off"), Ok(None));
+        for bad in ["", "G", "5", "1M", "-1G", "2.5G", "99999999999999G"] {
+            assert!(parse_limit(bad).is_err(), "{bad}");
         }
     }
 }

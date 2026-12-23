@@ -1,5 +1,7 @@
 //! `/var/log/auth.log` or `/var/log/secure`, where syslog writes them: the
-//! fallback when there is no journal to read.
+//! fallback when there is no journal to read. Unlike the journal, these
+//! files don't say who wrote a line: a local user can put one there under
+//! any program's name.
 
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -114,7 +116,14 @@ pub fn parse(l: &str, year: i32) -> Option<Line> {
         Some((i, p)) => (i, p.strip_suffix(']').and_then(|p| p.parse().ok())),
         None => (tag, None),
     };
-    Some(Line { usec: secs as u64 * 1_000_000, ident: ident.to_string(), pid, message: message.to_string() })
+    // Who sent it, the file doesn't say.
+    Some(Line {
+        usec: secs as u64 * 1_000_000,
+        ident: ident.to_string(),
+        pid,
+        by_root: false,
+        message: message.to_string(),
+    })
 }
 
 fn civil_days(y: i64, m: i64, d: i64) -> i64 {

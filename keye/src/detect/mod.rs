@@ -61,6 +61,7 @@ pub enum SecEvent {
         ppid: u32,
         uid: u32,
         comm: String,
+        /// The path exec was given, made absolute where that is known.
         file: String,
         argv: Vec<String>,
     },
@@ -202,6 +203,8 @@ pub struct Engine {
     config_status: Status,
     cfg: config::Config,
     raised: VecDeque<Raised>,
+    /// The open ones among those the last update raised, oldest first.
+    new_alerts: Vec<Alert>,
     /// Open alerts raised so far, by severity: low, medium, high.
     raised_count: [u64; 3],
     keys: HashSet<(u32, String)>,
@@ -223,6 +226,10 @@ pub struct Engine {
     logins: logins::Logins,
     /// Whether the logins read the journal yet: once, not on every reload.
     logins_ready: bool,
+    /// The kernel has been seen to report a process becoming root.
+    sees_root: bool,
+    /// Whether [`prove_creds_hook`] ran.
+    creds_tried: bool,
     setuid_today: (i64, u32),
     unexpected_uid: u32,
     /// Connected sockets by inode, from the last listing.
@@ -270,6 +277,7 @@ impl Engine {
             config_status: Status::Missing,
             cfg: config::Config::default(),
             raised: VecDeque::new(),
+            new_alerts: Vec::new(),
             raised_count: [0; 3],
             keys: HashSet::new(),
             procs: HashMap::new(),
@@ -288,6 +296,8 @@ impl Engine {
             kernel_rows: VecDeque::new(),
             logins: logins::Logins::default(),
             logins_ready: false,
+            sees_root: false,
+            creds_tried: false,
             setuid_today: (0, 0),
             unexpected_uid: 0,
             sockets: HashMap::new(),
@@ -395,6 +405,10 @@ impl Engine {
         for ev in std::mem::take(&mut inp.events) {
             self.event(ev, snap, &idx, inp.now_epoch, inp.now_boot, active);
         }
+        if inp.hooks.creds && !self.creds_tried && !cfg!(test) {
+            self.creds_tried = true;
+            prove_creds_hook();
+        }
         self.settle_creds(inp.now_boot, inp.now_epoch, false);
         if active {
             self.check_procs(snap, &idx, &inp);
@@ -436,6 +450,7 @@ impl Engine {
     /// Gives the alerts raised this update their parents, and sends the
     /// open ones out.
     fn deliver(&mut self, snap: &Snapshot, idx: &HashMap<u32, usize>) {
+        self.new_alerts.clear();
         let new = self.raised.iter().rev().take_while(|r| r.pending).count();
         let at = self.raised.len() - new;
         for i in at..self.raised.len() {
@@ -447,9 +462,18 @@ impl Engine {
             if !r.alert.allowlisted {
                 self.raised_count[r.alert.severity as usize] += 1;
                 self.export.send(&r.alert, r.exe.as_deref());
+                self.new_alerts.push(r.alert.clone());
             }
         }
+        while self.raised.len() > MAX_ALERTS {
+            self.raised.pop_front();
+        }
         self.export.flush(Instant::now());
+    }
+
+    /// The open alerts the last update raised, oldest first.
+    pub fn new_alerts(&self) -> &[Alert] {
+        &self.new_alerts
     }
 
     /// Ancestors of `pid`, nearest first, up to `max`; init ends the walk.
@@ -516,10 +540,8 @@ impl Engine {
             allowlisted,
             parents: Vec::new(),
         };
+        // `deliver` drops the oldest, once all of these are out.
         self.raised.push_back(Raised { alert, exe: exe.map(str::to_string), pending: true });
-        while self.raised.len() > MAX_ALERTS {
-            self.raised.pop_front();
-        }
         self.trail(epoch, "alert", pid, reason, Some(format!("{}: {rule}", source.label())));
         true
     }
@@ -1009,6 +1031,17 @@ impl Engine {
                 {
                     self.execs.remove(&old);
                 }
+                // The kernel's word that this is the real sudo, not a program
+                // called that. An exec without it ends what the process was.
+                let raised = self
+                    .pending
+                    .iter()
+                    .any(|c| c.pid == pid && ts.abs_diff(c.ts) < 2_000_000_000 && c.new_euid == 0 && c.old_euid != 0);
+                if raised {
+                    self.logins.became_root(pid, &file, epoch);
+                } else {
+                    self.logins.no_longer_root(pid, epoch);
+                }
                 // A setuid program's exec follows its credential change.
                 if let Some(i) = self.pending.iter().position(|c| c.pid == pid && ts.abs_diff(c.ts) < 2_000_000_000) {
                     let c = self.pending.remove(i);
@@ -1020,7 +1053,8 @@ impl Engine {
                 if !rules::is_elevator(&comm) {
                     self.logins.elevated(&[ppid, gp, pid], &self.users.name(uid), &comm, pid);
                 }
-                if rules::is_elevator(&comm) {
+                // run0 is no setuid program: it asks systemd.
+                if rules::is_elevator(&comm) && (raised || uid == 0 || comm == "run0" || !self.sees_root) {
                     self.logins.elevation(epoch, pid, self.users.name(uid), tty_of(pid), &comm);
                 }
                 // The first program of an SSH session, under sshd.
@@ -1057,7 +1091,8 @@ impl Engine {
                 if !active {
                     return;
                 }
-                if self.baseline.binary(&file, epoch) == baseline::Seen::New {
+                // A name that could not be made a path (`./x`) is no program.
+                if file.starts_with('/') && self.baseline.binary(&file, epoch) == baseline::Seen::New {
                     self.raise(
                         epoch,
                         pid,
@@ -1137,6 +1172,7 @@ impl Engine {
                     self.trail(epoch, "exit", pid, name, None);
                 }
                 self.logins.elevation_exit(pid);
+                self.logins.no_longer_root(pid, Self::epoch_of(ts, now_boot, now_epoch));
             }
             SecEvent::File { ts, pid, uid, comm, op, kind, level, inos, names, flags } => {
                 let epoch = Self::epoch_of(ts, now_boot, now_epoch);
@@ -1148,7 +1184,30 @@ impl Engine {
                 self.ptrace(epoch, pid, uid, &comm, target, snap, idx, active);
             }
             SecEvent::Cred { ts, pid, comm, old_uid, old_euid, old_suid, new_euid, caps } => {
+                // The hook works, so from here on a process that becomes root
+                // unseen did not.
+                if new_euid == 0 && old_euid != 0 && !self.sees_root {
+                    self.sees_root = true;
+                    self.root_already(snap, now_epoch);
+                    self.logins.sees_root(now_epoch);
+                }
                 self.pending.push(PendingCred { ts, pid, comm, old_uid, old_euid, old_suid, new_euid, caps });
+            }
+        }
+    }
+
+    /// Elevations that began before kEye could see them: a sudo waiting for
+    /// its password logs later.
+    fn root_already(&mut self, snap: &Snapshot, now_epoch: i64) {
+        for p in snap.procs.list.iter().filter(|p| rules::is_elevator(&p.comm)) {
+            // Real, effective, saved and filesystem uid. Root in a user
+            // namespace is not 0 here.
+            let status = std::fs::read_to_string(format!("/proc/{}/status", p.pid)).unwrap_or_default();
+            let uids = status.lines().find_map(|l| l.strip_prefix("Uid:")).unwrap_or_default();
+            if uids.split_whitespace().nth(1) == Some("0")
+                && let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", p.pid))
+            {
+                self.logins.became_root(p.pid, &exe.to_string_lossy(), now_epoch);
             }
         }
     }
@@ -2073,6 +2132,24 @@ impl Engine {
 fn trim_front<T>(v: &mut VecDeque<T>) {
     while v.len() > MAX_ROWS {
         v.pop_back();
+    }
+}
+
+/// Gives root up and takes it back on a thread that then ends, so that the
+/// credentials hook has something to report: a compiler can leave a hook
+/// that attaches and never runs. The rest of kEye stays root throughout.
+/// Without root there is nothing to give up, and the first sudo tells.
+fn prove_creds_hook() {
+    const NOBODY: libc::c_long = 65534;
+    const KEEP: libc::c_long = -1;
+    // SAFETY: geteuid has no preconditions; raw setresuid changes the
+    // calling thread only.
+    if unsafe { libc::geteuid() } == 0 {
+        let _ = std::thread::Builder::new().name("keye-creds".into()).spawn(|| unsafe {
+            if libc::syscall(libc::SYS_setresuid, KEEP, NOBODY, KEEP) == 0 {
+                libc::syscall(libc::SYS_setresuid, KEEP, 0 as libc::c_long, KEEP);
+            }
+        });
     }
 }
 

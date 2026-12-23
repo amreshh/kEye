@@ -6,6 +6,10 @@
 //!   (method, source address, failures);
 //! - exec events (the session's shell, what sudo ran);
 //! - logind's sessions or utmp (who is logged in now).
+//!
+//! Any user can write log lines. Who sent one, the journal knows; for sudo
+//! and pkexec, which log as the user, kEye also wants to have seen the
+//! kernel make that process root ([`Logins::became_root`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -13,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::fmt;
 use crate::state::{LoginRow, Logins as LoginsInfo, Mark, Severity};
 use crate::sys::authlog::AuthLog;
-use crate::sys::journal::{Journal, Line};
+use crate::sys::journal::{Journal, Line, is_program};
 use crate::sys::sessions::{self, Session};
 
 /// The programs whose log lines are read.
@@ -266,6 +270,19 @@ struct Burst {
     row: u64,
 }
 
+/// A process the kernel made root through a setuid program.
+struct Raised {
+    exe: String,
+    from: i64,
+    /// When it ended, or went on as another program.
+    until: Option<i64>,
+}
+
+/// How far a log line's time may be from the kernel's, both in seconds.
+const CLOCK_SLACK: i64 = 2;
+/// How long an ended process is remembered: its lines are read later.
+const ENDED_FOR: i64 = 600;
+
 #[derive(Default)]
 pub struct Logins {
     journal: Option<Journal>,
@@ -283,6 +300,13 @@ pub struct Logins {
     sessions: Option<Vec<Session>>,
     known_sessions: HashSet<String>,
     pub findings: Vec<Finding>,
+    /// Since when kEye sees every process that becomes root; `None` where
+    /// it doesn't (no eBPF).
+    sees_root_since: Option<i64>,
+    raised: HashMap<u32, Raised>,
+    /// Lines whose process has not been seen to become root: read just
+    /// before its events were, or forged.
+    unproven: Vec<Line>,
 }
 
 impl Logins {
@@ -335,9 +359,7 @@ impl Logins {
                 lines = a.poll();
                 self.reads_log = a.error.is_none();
             }
-            for l in lines {
-                self.line(&l);
-            }
+            self.take(lines, now);
         }
         if self.sessions_at.is_none_or(|p| t.duration_since(p) >= SESSIONS_EVERY) {
             self.sessions_at = Some(t);
@@ -349,6 +371,63 @@ impl Logins {
             self.failed_today = (day, 0);
         }
         self.conns.retain(|_, c| now - c.at < BURST_GAP);
+        if self.authlog.is_some() {
+            for f in &mut self.findings {
+                f.reason.push_str(" (says auth.log, where local users can write too)");
+            }
+        }
+    }
+
+    /// From `now` on, every process that becomes root is reported to
+    /// [`Logins::became_root`].
+    pub fn sees_root(&mut self, now: i64) {
+        self.sees_root_since.get_or_insert(now);
+    }
+
+    /// `pid` became root by running the setuid program `exe`.
+    pub fn became_root(&mut self, pid: u32, exe: &str, epoch: i64) {
+        self.raised.insert(pid, Raised { exe: exe.to_string(), from: epoch, until: None });
+    }
+
+    /// `pid` ended, or runs something else now.
+    pub fn no_longer_root(&mut self, pid: u32, epoch: i64) {
+        if let Some(r) = self.raised.get_mut(&pid) {
+            r.until.get_or_insert(epoch);
+        }
+    }
+
+    /// Whether the kernel vouches for the line: root sent it, or the
+    /// program that did was made root at the time.
+    fn proven(&self, l: &Line) -> bool {
+        let at = (l.usec / 1_000_000) as i64;
+        l.by_root
+            || self.sees_root_since.is_none_or(|t| at < t)
+            || l.pid.and_then(|p| self.raised.get(&p)).is_some_and(|r| {
+                is_program(&l.ident, &r.exe)
+                    && at >= r.from - CLOCK_SLACK
+                    && r.until.is_none_or(|t| at <= t + CLOCK_SLACK)
+            })
+    }
+
+    /// New log lines. Those of the journal have to be proven; what is not
+    /// by the next time, when its events are in, is left out.
+    fn take(&mut self, lines: Vec<Line>, now: i64) {
+        let waited = std::mem::take(&mut self.unproven);
+        for l in waited {
+            if self.proven(&l) {
+                self.line(&l);
+            }
+        }
+        for l in lines {
+            // auth.log doesn't say who wrote a line, so there is nothing
+            // to hold it against.
+            if self.journal.is_none() || self.proven(&l) {
+                self.line(&l);
+            } else {
+                self.unproven.push(l);
+            }
+        }
+        self.raised.retain(|_, r| r.until.is_none_or(|t| now - t < ENDED_FOR));
     }
 
     /// One log line.
@@ -791,7 +870,9 @@ impl Logins {
                 j.error.clone().unwrap_or_else(|| "the journal can't be read".into()),
                 if exec_events { "su and sudo from exec events" } else { "sessions only" }
             )),
-            (None, Some(a)) if self.reads_log => Some(format!("from {}", a.path.display())),
+            (None, Some(a)) if self.reads_log => {
+                Some(format!("from {}, where any local user can write lines too", a.path.display()))
+            }
             (None, Some(a)) => Some(a.error.clone().unwrap_or_default()),
             (None, None) => Some("no journal or auth.log to read · sessions and exec events only".into()),
         };
@@ -827,7 +908,7 @@ mod tests {
     use super::*;
 
     fn line(t: i64, ident: &str, pid: u32, msg: &str) -> Line {
-        Line { usec: t as u64 * 1_000_000, ident: ident.into(), pid: Some(pid), message: msg.into() }
+        Line { usec: t as u64 * 1_000_000, ident: ident.into(), pid: Some(pid), by_root: false, message: msg.into() }
     }
 
     #[test]
@@ -916,6 +997,46 @@ mod tests {
                 ok: true
             })
         );
+    }
+
+    #[test]
+    fn a_sudo_line_needs_a_process_that_became_root() {
+        let t = 1_797_600_000;
+        let said = |at: i64, ident: &str, pid: u32| {
+            line(at, ident, pid, "dev : TTY=pts/1 ; PWD=/ ; USER=root ; COMMAND=/usr/bin/id")
+        };
+        let logins = || Logins { journal: Some(Journal::in_dir(None, &[], 0)), ..Default::default() };
+        let pids = |l: &Logins| l.rows.iter().map(|(_, r)| r.pid).collect::<Vec<_>>();
+
+        // Without eBPF there is only the journal's word.
+        let mut l = logins();
+        l.take(vec![said(t, "sudo", 1)], t);
+        assert_eq!(pids(&l), [1]);
+
+        let mut l = logins();
+        l.sees_root(t);
+        l.became_root(10, "/usr/bin/sudo", t + 5);
+        l.became_root(11, "/usr/bin/newgrp", t + 5);
+        l.became_root(12, "/home/dev/sudo", t + 5);
+        l.became_root(13, "/usr/bin/sudo", t + 5);
+        l.no_longer_root(13, t + 6);
+        let lines = vec![
+            said(t - 60, "sudo", 9),  // before kEye looked
+            said(t + 5, "sudo", 10),  // genuine
+            said(t + 7, "sudo", 13),  // genuine, and gone
+            said(t + 5, "sudo", 11),  // another setuid program
+            said(t + 5, "sudo", 12),  // not where sudo is
+            said(t + 60, "sudo", 13), // the pid, used again
+            said(t + 5, "sudo", 14),  // never became root
+            said(t + 8, "sudo", 15),  // its event is still to come
+            Line { by_root: true, ..said(t + 5, "sudo", 16) },
+        ];
+        l.take(lines, t + 9);
+        assert_eq!(pids(&l), [9, 10, 13, 16]);
+        l.became_root(15, "/usr/bin/sudo", t + 8);
+        l.take(Vec::new(), t + 11);
+        assert_eq!(pids(&l), [9, 10, 13, 16, 15]);
+        assert!(l.unproven.is_empty(), "the rest was forged");
     }
 
     #[test]
