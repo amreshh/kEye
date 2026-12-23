@@ -28,8 +28,10 @@ CI doesn't build it for now: releases have only the binary's tarball.
 
 ## Arch Linux (AUR)
 
-- [`aur/keye`](aur/keye): a release, from its tag. Bump `pkgver` (and
-  reset `pkgrel` to 1) for each release.
+- [`aur/keye`](aur/keye): a release, from its tag. The version here is the
+  release it was last changed for; each GitHub release has the files with its
+  own version set ([`aur/set-version.sh`](aur/set-version.sh)), as
+  `keye-<version>-aur.tar.gz`. Publish those.
 - [`aur/keye-git`](aur/keye-git): the latest commit on main.
 
 Both build kEye from source with `cargo xtask build`, which needs
@@ -37,7 +39,7 @@ Both build kEye from source with `cargo xtask build`, which needs
 same files. `keye.install` prints how to give kEye privileges, and keeps
 capabilities over an upgrade.
 
-To publish one, after changing its PKGBUILD:
+To publish one, from the release's files or after changing its PKGBUILD:
 
 ```sh
 cd packaging/aur/keye

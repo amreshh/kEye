@@ -13,17 +13,14 @@ impl Engine {
             if pid == std::process::id() {
                 continue;
             }
-            let t = self.procs.entry(pid).or_default();
-            if t.start != start {
-                *t = Track { start, ..Default::default() };
-                self.alerts.keys.retain(|(p, _)| *p != pid);
-            }
+            let tick = self.tick;
+            let t = self.meet(pid, Some(start));
             let first = !t.checked;
             t.checked = true;
-            if first || (sweep_exe && t.exe_tick + 10 <= self.tick) {
+            if first || (sweep_exe && t.exe_tick + 10 <= tick) {
                 t.exe =
                     Some(std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned()));
-                t.exe_tick = self.tick;
+                t.exe_tick = tick;
             }
             if first {
                 t.argv0 = read_argv0(pid);
@@ -155,7 +152,7 @@ impl Engine {
             return;
         }
         let since = *t.hot_since.get_or_insert(now_epoch);
-        let start = t.start;
+        let start = t.start.unwrap_or(0);
         if now_epoch - since < HOT_FOR || self.has_alert(pid, "miner-pattern") {
             return;
         }

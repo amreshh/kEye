@@ -65,6 +65,21 @@ fn ebpf(buf: &mut Buffer, area: Rect, app: &App) {
         (Probes::Starting, _) => vec![dim("starting".into())],
     };
     let mut lines = vec![("mode", mode)];
+    if matches!(k.probes, Probes::Attached(_)) {
+        let lost = k.lost;
+        let events = match lost.events() {
+            0 => vec![ok(true), plain("none lost since kEye started".into())],
+            _ => vec![
+                ok(false),
+                plain(format!("lost {} exec and exit, {} file, ptrace and credential", lost.process, lost.security)),
+                dim("  too many at once: detection did not see them".into()),
+            ],
+        };
+        lines.push(("events", events));
+        if lost.flows > 0 {
+            lines.push(("", vec![dim(format!("{} network samples skipped", lost.flows))]));
+        }
+    }
     lines.push(("kernel", vec![plain(env.kernel.clone()), sp("  BTF ", t.fg(t.dim)), ok(env.btf)]));
     let user = if env.euid == 0 { "root".to_string() } else { format!("euid {}", env.euid) };
     lines.push(("user", vec![plain(user)]));

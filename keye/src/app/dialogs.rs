@@ -74,10 +74,16 @@ impl App {
                 };
                 let mut sent = 0;
                 if tree {
+                    // By the newest list, and only the processes in it: one
+                    // of these pids can be another process's by now.
+                    let list = &self.behind.as_deref().unwrap_or(&self.snap).procs.list;
+                    let starts: std::collections::HashMap<u32, u64> = list.iter().map(|p| (p.pid, p.start)).collect();
+                    let same = starts.get(&target.pid).is_some_and(|&s| target.started_at(s));
+                    let kids = if same { crate::sys::detail::descendants(list, target.pid) } else { Vec::new() };
                     // Children first, so none is re-parented and missed.
-                    let kids = crate::sys::detail::descendants(&self.snap.procs.list, target.pid);
                     for k in kids.iter().rev() {
-                        sent += usize::from(Target::new(k.pid).signal(sig).is_ok());
+                        let kid = starts.get(&k.pid).and_then(|&s| Target::shown(k.pid, s).ok());
+                        sent += usize::from(kid.is_some_and(|t| t.signal(sig).is_ok()));
                     }
                 }
                 let r = target.signal(sig).map(|()| {

@@ -56,6 +56,18 @@ struct FileOpen<'a> {
     flags: u32,
 }
 
+/// The file a program runs from, as the kernel sees it: whatever path,
+/// link or mount led to it, and whatever the process calls itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Program {
+    /// Who owns the file.
+    pub owner: Option<u32>,
+    /// The file's own name; a script's interpreter's.
+    pub name: String,
+    /// Its path, when it is in a folder that anyone may write in.
+    pub shared: Option<String>,
+}
+
 /// What the eBPF side reports, decoded. `ts` is boot-time nanoseconds.
 #[derive(Clone, Debug)]
 pub enum SecEvent {
@@ -68,16 +80,21 @@ pub enum SecEvent {
         /// The path exec was given, made absolute where that is known.
         file: String,
         argv: Vec<String>,
+        /// When the process started; 0 if unknown.
+        start_ns: u64,
+        program: Program,
     },
     Exit {
         ts: u64,
         pid: u32,
+        start_ns: u64,
         /// `task->exit_code`: the status shifted left 8, or the signal.
         code: u32,
     },
     File {
         ts: u64,
         pid: u32,
+        ppid: u32,
         uid: u32,
         comm: String,
         op: u8,
@@ -149,7 +166,11 @@ struct Raised {
 /// What the engine knows about one process.
 #[derive(Clone, Debug, Default)]
 struct Track {
-    start: u64,
+    /// When it started, in clock ticks after boot. With the pid it says
+    /// which process this is: `None` until something tells.
+    start: Option<u64>,
+    /// Its end was reported: the pid can be another process's next.
+    exited: bool,
     /// `None` until read; `Some(None)` when unreadable.
     exe: Option<Option<String>>,
     exe_tick: u64,
@@ -166,6 +187,47 @@ struct ExecInfo {
     cmd: String,
     epoch: i64,
     exited: bool,
+    /// The name it was started by, cut as the kernel cuts names.
+    typed: String,
+    /// Who owns the program's file, and whether [`Self::typed`] is really
+    /// its name (see [`trusted_name`]).
+    owner: Option<u32>,
+    trusted: bool,
+}
+
+/// What can be said about the program behind an event. A process sets its
+/// own name, so a name alone excuses nothing.
+#[derive(Clone, Debug, PartialEq)]
+enum Identity {
+    /// Root's program of this name.
+    System(String),
+    /// Someone else's, or one that goes by a name that isn't its own.
+    Other,
+}
+
+impl Identity {
+    fn is(&self, what: fn(&str) -> bool) -> bool {
+        matches!(self, Identity::System(name) if what(name))
+    }
+}
+
+/// The name `path` ends in, as the kernel cuts names: the rules' lists hold
+/// them like that.
+fn short_name(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    cut(base, keye_common::TASK_COMM_LEN - 1).to_string()
+}
+
+/// Whether a program that `uid` started as `file` is what that name says:
+/// root owns it, and it is called that itself. A link called `apt` in a home
+/// folder is not, whatever it leads to.
+///
+/// A script's own file is its interpreter, so there the path has to do, for
+/// root only: others can put what they like at any path, in a mount
+/// namespace of their own.
+fn trusted_name(file: &str, uid: u32, program: &Program) -> bool {
+    let own_name = short_name(file) == short_name(&program.name);
+    program.owner == Some(0) && (own_name || (uid == 0 && rules::in_system(file)))
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +259,12 @@ const MAX_ROWS: usize = 200;
 const MAX_PARENTS: usize = 6;
 /// Seconds at high CPU before an unknown binary is reported.
 const HOT_FOR: i64 = 300;
+/// Programs started that are remembered, and how many go at once when
+/// there are more.
+const MAX_EXECS: usize = 8192;
+const EXECS_DROPPED: usize = 1024;
+/// Bytes of a command line kept with them.
+const MAX_CMD: usize = 1024;
 
 /// The alerts raised, and what has been raised already.
 #[derive(Default)]
@@ -206,7 +274,9 @@ struct AlertLog {
     new: Vec<Alert>,
     /// Open alerts raised so far, by severity: low, medium, high.
     count: [u64; 3],
-    keys: HashSet<(u32, String)>,
+    /// What was raised about each process; [`Engine::meet`] forgets it when
+    /// the pid becomes another's.
+    keys: HashMap<u32, HashSet<String>>,
 }
 
 /// The security screen's rows, newest first.
@@ -421,7 +491,7 @@ impl Engine {
         let idx: HashMap<u32, usize> = snap.procs.list.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
         let active = self.enabled && self.builtin;
         for ev in std::mem::take(&mut inp.events) {
-            self.event(ev, snap, &idx, inp.now_epoch, inp.now_boot, active);
+            self.event(ev, snap, &idx, &inp, active);
         }
         if inp.hooks.creds && !self.creds.tried && !cfg!(test) {
             self.creds.tried = true;
@@ -540,7 +610,7 @@ impl Engine {
         source: AlertSource,
         reason: String,
     ) -> bool {
-        if !self.alerts.keys.insert((pid, format!("{rule}\0{key}"))) {
+        if !self.alerts.keys.entry(pid).or_default().insert(format!("{rule}\0{key}")) {
             return false;
         }
         let technique = if self.attack_tags { technique.or(attack::of_rule(rule)).map(str::to_string) } else { None };
@@ -577,7 +647,52 @@ impl Engine {
     }
 
     fn has_alert(&self, pid: u32, rule: &str) -> bool {
-        self.alerts.keys.iter().any(|(p, k)| *p == pid && k.split('\0').next() == Some(rule))
+        self.alerts.keys.get(&pid).is_some_and(|k| k.iter().any(|k| k.split('\0').next() == Some(rule)))
+    }
+
+    /// The process `pid` is now, which started at `start` where that is
+    /// known. When it is another than before, what was known and raised
+    /// about the pid goes; when it is the same one, seen through its exec
+    /// event and then in /proc, that stays, so nothing is raised twice.
+    fn meet(&mut self, pid: u32, start: Option<u64>) -> &mut Track {
+        let same = self.procs.get(&pid).is_some_and(|t| match (t.start, start) {
+            (Some(a), Some(b)) => a == b,
+            _ => !t.exited,
+        });
+        if !same {
+            self.procs.insert(pid, Track::default());
+            self.alerts.keys.remove(&pid);
+        }
+        let t = self.procs.entry(pid).or_default();
+        t.start = start.or(t.start);
+        t
+    }
+
+    /// The program behind an event of `pid`, from the kernel and /proc.
+    /// `comm` is what the process calls itself.
+    fn identity(&self, pid: u32, ppid: u32, uid: u32, comm: &str) -> Identity {
+        let started = |pid: u32| self.execs.get(&pid).filter(|e| !e.exited && e.owner.is_some());
+        let of = |e: &ExecInfo| if e.trusted { Identity::System(e.typed.clone()) } else { Identity::Other };
+        if let Some(e) = started(pid) {
+            return of(e);
+        }
+        // Running since before kEye, or forked and never ran a program.
+        match program_file(pid) {
+            Ok((path, 0)) => {
+                // Forked from a script: the exec of that says which.
+                let script = started(ppid).filter(|e| e.trusted && interpreter(&path)).map(|e| e.typed.clone());
+                let script = script.or_else(|| (uid == 0 && interpreter(&path)).then(|| script_of(pid)).flatten());
+                Identity::System(script.unwrap_or_else(|| short_name(&path)))
+            }
+            Ok(_) => Identity::Other,
+            // Another user's process, which kEye may not look into without
+            // root. For root's there is only its word.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && uid == 0 => {
+                started(ppid).map_or_else(|| Identity::System(comm.to_string()), of)
+            }
+            // Gone already: what it was forked from is what it ran.
+            Err(_) => started(ppid).map_or(Identity::Other, of),
+        }
     }
 
     // ── kernel events ────────────────────────────────────────────────────
@@ -639,8 +754,44 @@ impl Engine {
         self.procs.retain(|pid, _| alive.contains(pid));
         self.execs.retain(|pid, e| alive.contains(pid) || now_epoch - e.epoch < 1800);
         let flagged: HashSet<u32> = self.alerts.raised.iter().map(|r| r.alert.pid).collect();
-        self.alerts.keys.retain(|(pid, _)| alive.contains(pid) || flagged.contains(pid));
+        self.alerts.keys.retain(|pid, _| alive.contains(pid) || flagged.contains(pid));
     }
+}
+
+/// The path of the file `pid` runs, and who owns it.
+fn program_file(pid: u32) -> std::io::Result<(String, u32)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let exe = format!("/proc/{pid}/exe");
+    let path = std::fs::read_link(&exe)?.to_string_lossy().into_owned();
+    let path = path.strip_suffix(" (deleted)").unwrap_or(&path).to_string();
+    // Through the link: the file itself, not what is at its path now.
+    Ok((path, std::fs::metadata(&exe)?.uid()))
+}
+
+/// Whether the program at `path` runs scripts, so that its own name does
+/// not say what it does.
+fn interpreter(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    rules::is_shell(name) || ["python", "perl", "ruby"].iter().any(|i| name.starts_with(i))
+}
+
+/// The system's script that an interpreter of root's runs, by its command
+/// line.
+fn script_of(pid: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let script = cmd.split(|&b| b == 0).skip(1).find(|a| !a.starts_with(b"-"))?;
+    let script = std::str::from_utf8(script).ok().filter(|s| rules::in_system(s) && !s.contains("/../"))?;
+    (std::fs::metadata(script).ok()?.uid() == 0).then(|| short_name(script))
+}
+
+/// The first `max` bytes of `s`, not cut inside a character.
+fn cut(s: &str, max: usize) -> &str {
+    let mut n = s.len().min(max);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
 }
 
 fn trim_front<T>(v: &mut VecDeque<T>) {

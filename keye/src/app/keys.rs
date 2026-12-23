@@ -207,7 +207,7 @@ impl App {
                 let at = self.cursor.unwrap_or(0);
                 let at = if key.code == KeyCode::Left { (at + step).min(max) } else { at.saturating_sub(step) };
                 if !self.paused {
-                    self.paused = true;
+                    self.set_paused(true);
                     self.flash("paused: ← → move through time, p resumes");
                 }
                 self.cursor = Some(at);
@@ -275,9 +275,12 @@ impl App {
                 });
             }
             KeyCode::Char('p') => {
-                self.paused = !self.paused;
-                self.cursor = None;
-                self.flash(if self.paused { "paused: p resumes, ← → move through time" } else { "resumed" });
+                self.set_paused(!self.paused);
+                self.flash(match (self.paused, self.not_live()) {
+                    (false, _) => "resumed",
+                    (true, None) => "paused, still watching: p resumes, ← → move through time",
+                    (true, Some(_)) => "paused: p resumes, ← → move through time",
+                });
             }
             _ => {}
         }
@@ -317,8 +320,12 @@ impl App {
             KeyCode::Home => move_by(self, -1_000_000),
             KeyCode::End => move_by(self, 1_000_000),
             KeyCode::Char('p') => {
-                self.paused = !self.paused;
-                self.flash(if self.paused { "paused" } else { "resumed" });
+                self.set_paused(!self.paused);
+                self.flash(match (self.paused, self.not_live()) {
+                    (false, _) => "resumed",
+                    (true, None) => "paused, still watching: p resumes",
+                    (true, Some(_)) => "paused",
+                });
             }
             KeyCode::Char('t') => {
                 self.detail_threads = !self.detail_threads;
@@ -337,12 +344,12 @@ impl App {
             }
             KeyCode::Char('k') => {
                 let comm = d.map(|d| d.comm.clone()).unwrap_or_default();
-                self.confirm = Some(Confirm::Signal { target: Target::new(pid), comm, tree: false });
+                self.confirm = self.target(pid).map(|target| Confirm::Signal { target, comm, tree: false });
             }
             KeyCode::Char('r') => {
                 let (comm, nice) = d.map(|d| (d.comm.clone(), d.nice)).unwrap_or_default();
                 let to = (nice + 5).min(19);
-                self.confirm = Some(Confirm::Renice { target: Target::new(pid), comm, from: nice, to });
+                self.confirm = self.target(pid).map(|target| Confirm::Renice { target, comm, from: nice, to });
             }
             _ => {}
         }
@@ -372,9 +379,11 @@ impl App {
             _ if f.is_some_and(|f| !f.alive) && matches!(key.code, KeyCode::Char('s' | 'k' | 'K')) => {
                 self.flash(format!("{pid} has exited"))
             }
-            KeyCode::Char('s') => self.confirm = Some(Confirm::Stop { target: Target::new(pid), comm }),
-            KeyCode::Char('k') => self.confirm = Some(Confirm::Signal { target: Target::new(pid), comm, tree: false }),
-            KeyCode::Char('K') => self.confirm = Some(Confirm::Signal { target: Target::new(pid), comm, tree: true }),
+            KeyCode::Char('s') => self.confirm = self.target(pid).map(|target| Confirm::Stop { target, comm }),
+            KeyCode::Char(k @ ('k' | 'K')) => {
+                let tree = k == 'K';
+                self.confirm = self.target(pid).map(|target| Confirm::Signal { target, comm, tree });
+            }
             KeyCode::Char('a') => {
                 // Its open findings, most severe first; Tab picks another.
                 let mut choices: Vec<AllowChoice> = Vec::new();

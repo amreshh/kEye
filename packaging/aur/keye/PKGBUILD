@@ -6,7 +6,7 @@
 # (they are for the host), then kEye with them built in.
 
 pkgname=keye
-pkgver=0.1.0
+pkgver=0.1.7
 pkgrel=1
 pkgdesc='Terminal system monitor that uses eBPF to see what /proc misses'
 arch=('x86_64')

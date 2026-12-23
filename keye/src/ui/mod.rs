@@ -170,7 +170,7 @@ const MAIN_HELP: &[(&str, &str)] = &[
     ("C", "containers & sandboxes"),
     ("A", "AI agents"),
     ("D", "doctor: what kEye can see here, and how to see more"),
-    ("p", "pause updates"),
+    ("p", "pause the screen; kEye keeps watching and recording"),
     ("← →", "paused: move back and forth in time (Shift: 10 steps)"),
     ("R", "reload keye.toml and definition files"),
     ("T", "colour theme: ↑↓ preview, Enter uses it and saves it in keye.toml"),
@@ -280,9 +280,14 @@ pub fn header_main(buf: &mut Buffer, area: Rect, app: &App) {
     }
     if app.paused {
         tags.push(sp("PAUSED", t.bold(t.yellow)));
+        // Only the screen is: what it is not showing.
+        if app.missed_alerts > 0 {
+            let s = if app.missed_alerts == 1 { "" } else { "s" };
+            tags.push(sp(format!(" · {} new alert{s}", app.missed_alerts), t.bold(t.red)));
+        }
         tags.push(sp("  ", Style::new()));
     }
-    let probes = vec![
+    let mut probes = vec![
         sp("probes", dim),
         match &s.keye.probes {
             Probes::Attached(n) => sp(format!(" {n}"), t.fg(t.green)),
@@ -290,6 +295,11 @@ pub fn header_main(buf: &mut Buffer, area: Rect, app: &App) {
             Probes::Starting => sp(" …", dim),
         },
     ];
+    // Detection has not seen everything: the doctor says more.
+    let lost = s.keye.lost.events();
+    if lost > 0 {
+        probes.push(sp(format!(" · {} lost", fmt::count(lost)), t.bold(t.yellow)));
+    }
     let open = s.alerts.open();
     let high = s.alerts.list.iter().any(|a| !a.allowlisted && a.severity == crate::state::Severity::High);
     let alerts = vec![
@@ -579,6 +589,22 @@ mod tests {
             let c = &buf[(start + dx, y as u16)];
             assert!(!c.modifier.contains(ratatui::style::Modifier::BOLD), "{dx}: {c:?}");
         }
+    }
+
+    #[test]
+    fn says_what_was_lost_and_what_a_pause_hides() {
+        let mut app = demo_app();
+        assert!(!screen(&mut app, 200, 50).contains("lost"));
+        app.snap.keye.lost = crate::state::Lost { process: 1200, security: 34, flows: 5 };
+        app.on_key(key(KeyCode::Char('p')));
+        app.missed_alerts = 2;
+        let text = screen(&mut app, 200, 50);
+        let header = text.lines().next().unwrap();
+        assert!(header.contains("PAUSED · 2 new alerts") && header.contains("probes 9 · "), "{header}");
+        assert!(header.contains(" lost  alerts"), "{header}");
+        app.on_key(key(KeyCode::Char('D')));
+        let text = screen(&mut app, 200, 50);
+        assert!(text.contains("lost 1200 exec and exit, 34 file, ptrace and credential"), "{text}");
     }
 
     #[test]

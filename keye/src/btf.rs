@@ -212,6 +212,13 @@ impl Btf {
         self.find(KIND_FUNC, "", name).is_some()
     }
 
+    /// Which argument of `func`, from 0, is called `param`.
+    pub fn param_index(&self, func: &str, param: &str) -> Option<u32> {
+        let proto = self.ty(self.find(KIND_FUNC, "", func)?.size_or_type).filter(|t| t.kind == KIND_FUNC_PROTO)?;
+        (0..proto.vlen)
+            .find(|&i| u32_at(&self.data, proto.at + 12 + i as usize * 8).is_some_and(|n| self.name(n) == param))
+    }
+
     /// Whether `tp_btf` programs can attach to this tracepoint: the kernel
     /// describes each one with a `btf_trace_<name>` typedef.
     pub fn has_tracepoint(&self, name: &str) -> bool {
@@ -323,6 +330,13 @@ mod tests {
         {
             assert!(b.has_func(f), "{f}");
         }
+        assert_eq!(b.param_index("commit_creds", "new"), Some(0));
+        assert_eq!(b.param_index("security_inode_rename", "new_dentry"), Some(3));
+        // One further since Linux 7.4, which passes the mount's id map first.
+        let idmap = b.param_index("security_inode_symlink", "idmap").is_some();
+        assert_eq!(b.param_index("security_inode_symlink", "dentry"), Some(if idmap { 2 } else { 1 }));
+        assert_eq!(b.param_index("commit_creds", "nope"), None);
+        assert_eq!(b.param_index("no_such_function", "new"), None);
         assert!(b.has_tracepoint("sched_process_exec"));
         assert!(!b.has_tracepoint("tcp_sendmsg"));
         // Kernels with the socket tracepoints (6.3) have plain u16 sk_type

@@ -312,7 +312,14 @@ pub struct App {
     pub detail_scroll: [usize; 2],
     pub child_sel: usize,
     pub confirm: Option<Confirm>,
+    /// The screen stands still. Live, kEye goes on sampling, detecting and
+    /// recording, into `behind`.
     pub paused: bool,
+    /// What the screen shows once it resumes: the samples taken since a
+    /// live kEye was paused.
+    behind: Option<Box<Snapshot>>,
+    /// Alerts raised since then.
+    pub missed_alerts: usize,
     /// While paused: how many samples back every chart marks (← →).
     pub cursor: Option<usize>,
     pub help: bool,
@@ -386,6 +393,8 @@ impl App {
             child_sel: 0,
             confirm: None,
             paused: false,
+            behind: None,
+            missed_alerts: 0,
             cursor: None,
             help: false,
             message: None,
@@ -508,11 +517,40 @@ impl App {
         self.message = Some((msg.into(), Instant::now()));
     }
 
-    /// Called once per refresh interval.
+    /// Called once per refresh interval. A paused demo or replay stops; a
+    /// live kEye only stops the screen.
     pub fn tick(&mut self) {
-        if !self.paused {
+        if !self.paused || matches!(self.source, Source::Live(_)) {
             self.refresh();
         }
+    }
+
+    /// Stops the screen, or shows what happened meanwhile.
+    fn set_paused(&mut self, on: bool) {
+        self.paused = on;
+        self.missed_alerts = 0;
+        if on {
+            return;
+        }
+        self.cursor = None;
+        if let Some(now) = self.behind.take() {
+            self.snap = *now;
+            self.rebuild_view();
+        }
+    }
+
+    /// The process `pid` of the screen, to act on. None, and a message, when
+    /// it is no longer that process.
+    fn target(&mut self, pid: u32) -> Option<Target> {
+        if self.not_live().is_some() {
+            return Some(Target::unreal(pid));
+        }
+        let start = self.snap.procs.list.iter().find(|p| p.pid == pid).map(|p| p.start);
+        let target = start.and_then(|s| Target::shown(pid, s).ok());
+        if target.is_none() {
+            self.flash(format!("{pid} has exited"));
+        }
+        target
     }
 
     /// The process to read in detail: the detail screen's, or the
@@ -542,8 +580,16 @@ impl App {
             }
             Source::Live(c) => {
                 c.watch(watch, open, threads, flagged);
-                c.sample(&mut self.snap);
-                self.snap.clock = clock;
+                let snap = if self.paused {
+                    self.behind.get_or_insert_with(|| Box::new(self.snap.clone()))
+                } else {
+                    &mut self.snap
+                };
+                c.sample(snap);
+                snap.clock = clock;
+                if self.paused {
+                    self.missed_alerts += c.new_alerts().len();
+                }
             }
             Source::Replay { player, started } => {
                 let (target, fresh) = if *started { (player.pos + 1, false) } else { (0, true) };
@@ -561,13 +607,16 @@ impl App {
             }
         }
         if let Some(r) = &mut self.recorder {
-            r.write(&self.snap, fmt::now_epoch());
+            r.write(self.behind.as_deref().unwrap_or(&self.snap), fmt::now_epoch());
             if let Some(e) = r.error.clone()
                 && !self.record_error_said
             {
                 self.record_error_said = true;
                 self.flash(format!("recording stopped: {e}"));
             }
+        }
+        if self.behind.is_some() {
+            return;
         }
         if self.snap.procs.list.iter().any(|p| p.gpu.is_some_and(|g| g >= 0.5)) {
             self.gpu_seen = Some(Instant::now());

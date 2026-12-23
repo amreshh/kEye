@@ -9,22 +9,33 @@ impl Engine {
         ev: SecEvent,
         snap: &Snapshot,
         idx: &HashMap<u32, usize>,
-        now_epoch: i64,
-        now_boot: u64,
+        inp: &Inputs<'_>,
         active: bool,
     ) {
+        let (now_epoch, now_boot) = (inp.now_epoch, inp.now_boot);
+        // As /proc gives it: whole clock ticks.
+        let ticks = |ns: u64| (ns > 0).then(|| ns / (1e9 / inp.hz) as u64);
         match ev {
-            SecEvent::Exec { ts, pid, ppid, uid, comm, file, argv } => {
+            SecEvent::Exec { ts, pid, ppid, uid, comm, file, argv, start_ns, program } => {
                 let epoch = Self::epoch_of(ts, now_boot, now_epoch);
-                let cmd = fmt::sanitize(&argv.join(" "));
+                let track = self.meet(pid, ticks(start_ns));
+                // What /proc said of it was the program before this one.
+                (track.exe, track.argv0, track.checked) = (None, None, false);
+                let cmd = fmt::sanitize(cut(&argv.join(" "), MAX_CMD));
                 let cmd = if cmd.is_empty() { comm.clone() } else { cmd };
                 let parent = self.name_of(ppid, snap, idx).unwrap_or_else(|| ppid.to_string());
-                self.execs.insert(pid, ExecInfo { ppid, comm: comm.clone(), cmd: cmd.clone(), epoch, exited: false });
-                if self.execs.len() > 8192
-                    && let Some(old) = self.execs.iter().min_by_key(|(_, e)| e.epoch).map(|(p, _)| *p)
-                {
-                    self.execs.remove(&old);
-                }
+                let info = ExecInfo {
+                    ppid,
+                    comm: comm.clone(),
+                    cmd: cmd.clone(),
+                    epoch,
+                    exited: false,
+                    typed: short_name(&file),
+                    owner: program.owner,
+                    trusted: trusted_name(&file, uid, &program),
+                };
+                self.execs.insert(pid, info);
+                self.trim_execs();
                 // The kernel's word that this is the real sudo, not a program
                 // called that. An exec without it ends what the process was.
                 let raised =
@@ -117,18 +128,21 @@ impl Engine {
                         format!("started as {argv0}, a kernel thread's name, but it runs {file}"),
                     );
                 }
-                if file.starts_with('/') && rules::in_tmp(&file) {
+                // The file's own path first: the one typed can be a link.
+                let paths = [program.shared.as_deref(), Some(file.as_str()).filter(|f| f.starts_with('/'))];
+                if let Some(path) = paths.into_iter().flatten().find(|p| rules::in_tmp(p)) {
+                    let link = if path == file { String::new() } else { format!(", started as {file},") };
                     self.raise(
                         epoch,
                         pid,
                         &comm,
-                        Some(&file),
+                        Some(path),
                         "exec-from-tmp",
                         "",
                         Severity::Med,
                         None,
                         AlertSource::Local,
-                        format!("runs {file} from a world-writable folder"),
+                        format!("runs {path}{link} from a world-writable folder"),
                     );
                 }
                 if rules::is_shell(&comm) {
@@ -153,7 +167,8 @@ impl Engine {
                     self.agent_exec(epoch, pid, ppid, &comm, &argv, active);
                 }
             }
-            SecEvent::Exit { ts, pid, code } => {
+            SecEvent::Exit { ts, pid, start_ns, code } => {
+                self.meet(pid, ticks(start_ns)).exited = true;
                 if let Some(e) = self.execs.get_mut(&pid) {
                     e.exited = true;
                 }
@@ -170,16 +185,19 @@ impl Engine {
                 self.logins.elevation_exit(pid);
                 self.logins.no_longer_root(pid, Self::epoch_of(ts, now_boot, now_epoch));
             }
-            SecEvent::File { ts, pid, uid, comm, op, kind, level, inos, names, flags } => {
+            SecEvent::File { ts, pid, ppid, uid, comm, op, kind, level, inos, names, flags } => {
+                self.meet(pid, None);
                 let epoch = Self::epoch_of(ts, now_boot, now_epoch);
                 let file = FileOpen { op, kind, level: level as usize, inos: &inos, names: &names, flags };
-                self.file_event(epoch, pid, uid, &comm, file, snap, idx, active);
+                self.file_event(epoch, pid, ppid, uid, &comm, file, snap, idx, active);
             }
             SecEvent::Ptrace { ts, pid, uid, comm, target } => {
                 let epoch = Self::epoch_of(ts, now_boot, now_epoch);
+                self.meet(pid, None);
                 self.ptrace(epoch, pid, uid, &comm, target, snap, idx, active);
             }
             SecEvent::Cred { ts, pid, comm, old_uid, old_euid, old_suid, new_euid, caps } => {
+                self.meet(pid, None);
                 // The hook works, so from here on a process that becomes root
                 // unseen did not.
                 if new_euid == 0 && old_euid != 0 && !self.creds.sees_root {
@@ -189,6 +207,19 @@ impl Engine {
                 }
                 self.creds.pending.push(PendingCred { ts, pid, comm, old_uid, old_euid, old_suid, new_euid, caps });
             }
+        }
+    }
+
+    /// Forgets the oldest programs started, those that ended first, when
+    /// there are many: some at a time, as finding them takes a look at all.
+    fn trim_execs(&mut self) {
+        if self.execs.len() <= MAX_EXECS {
+            return;
+        }
+        let mut old: Vec<(bool, i64, u32)> = self.execs.iter().map(|(&p, e)| (!e.exited, e.epoch, p)).collect();
+        old.select_nth_unstable(EXECS_DROPPED);
+        for (_, _, pid) in &old[..EXECS_DROPPED] {
+            self.execs.remove(pid);
         }
     }
 
@@ -249,6 +280,7 @@ impl Engine {
         &mut self,
         epoch: i64,
         pid: u32,
+        ppid: u32,
         uid: u32,
         comm: &str,
         file: FileOpen<'_>,
@@ -298,8 +330,10 @@ impl Engine {
             _ if flags & libc::O_APPEND as u32 != 0 => "append",
             _ => "write",
         };
-        let pkg = rules::is_package_manager(comm);
-        let tool = rules::is_admin_tool(comm);
+        // What the program is, not what the process calls itself.
+        let program = self.identity(pid, ppid, uid, comm);
+        let pkg = program.is(rules::is_package_manager);
+        let tool = program.is(rules::is_admin_tool);
         let owner = place.home_uid == Some(uid);
         let mut row = FileRow {
             time: fmt::clock(epoch),
@@ -331,6 +365,11 @@ impl Engine {
                 Severity::Med
             };
             let who = self.users.name(uid);
+            let claim = if rules::is_package_manager(comm) || rules::is_admin_tool(comm) {
+                format!(", by a program that calls itself {comm} and is not the system's")
+            } else {
+                String::new()
+            };
             let exe = self.exe_of(pid);
             self.raise(
                 epoch,
@@ -342,7 +381,7 @@ impl Engine {
                 severity,
                 Some(place.technique),
                 AlertSource::Local,
-                format!("{op_name} {} as {who}", r.path),
+                format!("{op_name} {} as {who}{claim}", r.path),
             );
             row.note = Some("persistence-write".into());
             row.mark = Mark::Bad;
@@ -366,17 +405,22 @@ impl Engine {
     ) {
         let tname = self.name_of(target, snap, idx).unwrap_or_else(|| "?".into());
         let tuid = idx.get(&target).map(|&i| snap.procs.list[i].uid);
-        let debugger = rules::is_debugger(comm);
+        let ppid = self.parent_of(pid, snap, idx).unwrap_or(0);
+        let debugger = self.identity(pid, ppid, uid, comm).is(rules::is_debugger);
+        // A debugger of the user's own (~/.cargo/bin/py-spy) can't be told
+        // from a program that took its name: fine, except on what holds
+        // secrets.
+        let own = !debugger && rules::is_debugger(comm) && !rules::is_sensitive(&tname);
         let other_user = tuid.is_some_and(|t| t != uid);
         let mut row = PrivRow {
             time: fmt::clock(epoch),
             pid,
             process: comm.to_string(),
             change: format!("ptrace {tname} ({target})"),
-            via: if debugger { "debugger".into() } else { "attach".into() },
+            via: if debugger || own { "debugger".into() } else { "attach".into() },
             mark: Mark::Normal,
         };
-        if active && (!debugger || other_user) {
+        if active && (!(debugger || own) || other_user) {
             let severity = if other_user || rules::is_sensitive(&tname) { Severity::High } else { Severity::Med };
             let who = if other_user { " another user's process" } else { "" };
             self.raise(

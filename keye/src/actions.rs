@@ -27,7 +27,27 @@ fn os_result(r: i64) -> io::Result<()> {
 }
 
 impl Target {
-    pub fn new(pid: u32) -> Self {
+    /// The process `pid` that started at `start` (clock ticks after boot),
+    /// as the screen shows it. An error when the pid is another's by now,
+    /// or nobody's: the list is up to a refresh old, or older when paused.
+    pub fn shown(pid: u32, start: u64) -> io::Result<Self> {
+        // Opened first: once it names the right process, it always does.
+        let t = Self::open(pid);
+        if t.start == Some(start) { Ok(t) } else { Err(Self::gone()) }
+    }
+
+    /// A process of a demo or a recording: only its number. Nothing can be
+    /// sent to it, as the pid may be a real process's here.
+    pub fn unreal(pid: u32) -> Self {
+        Target { pid, pidfd: None, start: None }
+    }
+
+    /// Whether this is the process that started at `start`.
+    pub fn started_at(&self, start: u64) -> bool {
+        self.start == Some(start)
+    }
+
+    fn open(pid: u32) -> Self {
         // SAFETY: pidfd_open takes a pid and flags and returns a new fd.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) };
         // SAFETY: a non-negative result is an fd that we now own.
@@ -103,7 +123,7 @@ mod tests {
     #[test]
     fn signals_and_renices_a_child() {
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let t = Target::new(child.id());
+        let t = Target::shown(child.id(), start_ticks(child.id()).unwrap()).unwrap();
         assert!(t.same());
         assert_eq!(t.renice(5).unwrap(), 1);
         let st = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
@@ -116,5 +136,18 @@ mod tests {
         // The process is gone: no second signal reaches anyone.
         assert!(t.signal(libc::SIGTERM).is_err());
         assert!(t.renice(0).is_err());
+    }
+
+    #[test]
+    fn only_the_process_that_was_shown() {
+        let me = std::process::id();
+        let start = start_ticks(me).unwrap();
+        assert!(Target::shown(me, start).is_ok_and(|t| t.started_at(start)));
+        // The same pid, but a process that started at another time.
+        assert!(Target::shown(me, start - 1).is_err());
+        assert!(Target::shown(5_000_000, start).is_err(), "above any pid");
+        // A demo's process may have a real one's number.
+        assert!(Target::unreal(me).signal(0).is_err());
+        assert!(Target::unreal(me).renice(0).is_err());
     }
 }

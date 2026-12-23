@@ -31,23 +31,37 @@ pub struct Resolver {
     read_at: Option<Instant>,
     /// Folders by pid, until their exec event comes.
     waiting: HashMap<u32, String>,
+    /// Programs in a folder anyone may write in, by pid, until then.
+    programs: HashMap<u32, String>,
 }
 
 impl Resolver {
     /// Takes the folder of the exec whose event comes next.
     pub fn cwd(&mut self, e: &CwdEvent) {
+        let dir = self.resolve(e, false);
+        keep(&mut self.waiting, e.header.tgid, dir);
+    }
+
+    /// Takes the program's file of the exec whose event comes next: where
+    /// it is, whatever link the path exec was given goes through.
+    pub fn exe(&mut self, e: &CwdEvent) {
+        let file = self.resolve(e, true);
+        keep(&mut self.programs, e.header.tgid, file);
+    }
+
+    /// The program's file, if it was sent.
+    pub fn program(&mut self, pid: u32) -> Option<String> {
+        self.programs.remove(&pid)
+    }
+
+    /// The path an event's names stand for on this system. `cut`: also
+    /// where a name was too long to be sent whole.
+    fn resolve(&mut self, e: &CwdEvent, cut: bool) -> Option<String> {
         if self.read_at.is_none_or(|t| t.elapsed() >= MOUNTS_FOR) {
             self.read_at = Some(Instant::now());
             self.mounts = std::fs::read_to_string("/proc/self/mountinfo").map(|t| parse(&t)).unwrap_or_default();
         }
-        if self.waiting.len() >= MAX_WAITING {
-            self.waiting.clear();
-        }
-        if let Some(dir) = inside(e).and_then(|p| place(&self.mounts, e.dev, &p)) {
-            self.waiting.insert(e.header.tgid, dir);
-        } else {
-            self.waiting.remove(&e.header.tgid);
-        }
+        inside(e, cut).and_then(|p| place(&self.mounts, e.dev, &p))
     }
 
     /// The path `file`, which `pid` ran, stands for. A relative one whose
@@ -76,9 +90,21 @@ impl Resolver {
     }
 }
 
+/// Keeps `path` for `pid`, or nothing where it is not known.
+fn keep(map: &mut HashMap<u32, String>, pid: u32, path: Option<String>) {
+    if map.len() >= MAX_WAITING {
+        map.clear();
+    }
+    match path {
+        Some(p) => map.insert(pid, p),
+        None => map.remove(&pid),
+    };
+}
+
 /// The folder's path from the root of its filesystem; `None` when the
-/// event does not hold all of it.
-fn inside(e: &CwdEvent) -> Option<String> {
+/// event does not hold all of it. With `cut`, a name that may have been cut
+/// is good enough: the folders above it still say where it is.
+fn inside(e: &CwdEvent, cut: bool) -> Option<String> {
     let names = &e.names[..(e.depth as usize).min(CWD_DEPTH)];
     if e.whole == 0 {
         return None;
@@ -87,7 +113,7 @@ fn inside(e: &CwdEvent) -> Option<String> {
     for n in names.iter().rev() {
         let n = cstr_bytes(n);
         // As long as fits: probably cut.
-        if n.is_empty() || n.len() >= CWD_NAME_LEN - 1 {
+        if n.is_empty() || (!cut && n.len() >= CWD_NAME_LEN - 1) {
             return None;
         }
         out.push('/');
@@ -212,9 +238,23 @@ broken";
     #[test]
     fn a_folder_that_is_cut_short_is_not_used() {
         let long = "n".repeat(CWD_NAME_LEN - 1);
-        assert_eq!(inside(&event(1, 45, &["a"], false)), None);
-        assert_eq!(inside(&event(1, 45, &["a", &long], true)), None);
-        assert_eq!(inside(&event(1, 45, &["b", "a"], true)).as_deref(), Some("/a/b"));
+        assert_eq!(inside(&event(1, 45, &["a"], false), false), None);
+        assert_eq!(inside(&event(1, 45, &["a", &long], true), false), None);
+        assert_eq!(inside(&event(1, 45, &["b", "a"], true), false).as_deref(), Some("/a/b"));
+    }
+
+    #[test]
+    fn a_program_in_tmp_is_known_by_its_own_path() {
+        let mut r = resolver();
+        let gone = u32::MAX - 1;
+        r.exe(&event(gone, 45, &["x", ".hidden"], true));
+        assert_eq!(r.absolute("/home/dev/link", gone, 0), "/home/dev/link", "as typed");
+        assert_eq!(r.program(gone).as_deref(), Some("/tmp/.hidden/x"));
+        assert_eq!(r.program(gone), None, "for one exec");
+        // A name too long to be sent whole does not hide where it is.
+        let long = "n".repeat(CWD_NAME_LEN - 1);
+        r.exe(&event(gone, 45, &[&long], true));
+        assert!(r.program(gone).unwrap().starts_with("/tmp/nnn"));
     }
 
     #[test]

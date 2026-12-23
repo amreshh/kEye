@@ -173,6 +173,15 @@ pub fn render(s: &Snapshot) -> String {
             _ => 0.0,
         },
     );
+    o.family(
+        "keye_events_lost_total",
+        "counter",
+        "Kernel events that came faster than kEye read them, since it started.",
+    );
+    let lost = s.keye.lost;
+    for (kind, n) in [("process", lost.process), ("security", lost.security), ("flows", lost.flows)] {
+        o.sample("keye_events_lost_total", &[("kind", kind)], n as f64);
+    }
     o.one("keye_self_cpu_percent", "gauge", "kEye's own CPU use, percent of one CPU.", s.keye.cpu_pct as f64);
     o.one("keye_self_resident_bytes", "gauge", "kEye's own resident memory.", s.keye.rss as f64);
 

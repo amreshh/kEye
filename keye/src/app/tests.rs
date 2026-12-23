@@ -354,3 +354,112 @@ fn agent_sessions_open_as_trees() {
     let rules: Vec<&str> = choices.iter().map(|c| c.rule.as_str()).collect();
     assert_eq!(rules, ["curl-pipe-sh", "secret-read", "upload-unknown-host"]);
 }
+
+/// An app that watches this machine, without eBPF.
+fn live_app() -> App {
+    let opts = Options {
+        demo: false,
+        interval: Duration::from_secs(1),
+        no_ebpf: true,
+        config_path: Some(PathBuf::from("/nonexistent/keye.toml")),
+        record: None,
+        replay: None,
+    };
+    App::new(opts, ColorDepth::TrueColor)
+}
+
+fn sleeper() -> std::process::Child {
+    std::process::Command::new("sleep").arg("30").spawn().unwrap()
+}
+
+#[test]
+fn a_paused_screen_goes_on_watching() {
+    let mut app = live_app();
+    app.tick();
+    let before = app.snap.cpu.history.len();
+    app.on_key(key(KeyCode::Char('p')));
+    let mut child = sleeper();
+    let pid = child.id();
+    app.tick();
+    app.tick();
+    let has = |app: &App| app.snap.procs.list.iter().any(|p| p.pid == pid);
+    assert!(!has(&app), "the screen stands still");
+    assert_eq!(app.snap.cpu.history.len(), before);
+    app.on_key(key(KeyCode::Char('p')));
+    assert!(has(&app), "resumed, it shows what came meanwhile");
+    assert_eq!(app.snap.cpu.history.len(), before + 2, "with no gap in the graphs");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // A demo has nothing to miss: it stops.
+    let mut app = demo_app();
+    app.on_key(key(KeyCode::Char('p')));
+    let clock = app.snap.cpu.history.len();
+    app.tick();
+    assert!(app.behind.is_none() && app.snap.cpu.history.len() == clock);
+}
+
+#[test]
+fn recording_goes_on_while_paused() {
+    let dir = std::env::temp_dir().join(format!("keye-app-paused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("r.keye");
+    let mut app = live_app();
+    app.recorder = Some(crate::record::Recorder::create(&path, Duration::from_secs(1), "box").unwrap());
+    app.on_key(key(KeyCode::Char('p')));
+    app.tick();
+    app.tick();
+    drop(app);
+    assert_eq!(crate::record::Player::open(&path).unwrap().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn kill_is_for_the_process_on_screen() {
+    let mut app = live_app();
+    let mut child = sleeper();
+    let pid = child.id();
+    app.tick();
+    app.screens = vec![Screen::Main, Screen::ProcessDetail(pid)];
+    // The list has another process with that pid: this one took it over.
+    let shown = app.snap.procs.list.iter_mut().find(|p| p.pid == pid).unwrap();
+    shown.start -= 1;
+    app.on_key(key(KeyCode::Char('k')));
+    assert!(app.confirm.is_none(), "no dialog for a process that is gone");
+    assert!(app.message().unwrap().contains("has exited"));
+    app.on_key(key(KeyCode::Char('r')));
+    assert!(app.confirm.is_none());
+    // The right one.
+    app.snap.procs.list.iter_mut().find(|p| p.pid == pid).unwrap().start += 1;
+    app.on_key(key(KeyCode::Char('k')));
+    assert!(matches!(app.confirm, Some(Confirm::Signal { tree: false, .. })));
+    app.on_key(key(KeyCode::Char('y')));
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+}
+
+#[test]
+fn killing_a_tree_spares_a_pid_that_changed_hands() {
+    let mut app = live_app();
+    let (mut top, mut kid, mut other) = (sleeper(), sleeper(), sleeper());
+    app.tick();
+    // As if the second and third were children of the first, and the third
+    // has since ended and another process has its pid.
+    for p in &mut app.snap.procs.list {
+        if p.pid == kid.id() || p.pid == other.id() {
+            p.ppid = top.id();
+        }
+        if p.pid == other.id() {
+            p.start -= 1;
+        }
+    }
+    app.screens = vec![Screen::Main, Screen::Flagged(top.id())];
+    app.on_key(key(KeyCode::Char('K')));
+    app.on_key(key(KeyCode::Char('y')));
+    assert!(app.message().unwrap().ends_with("and 1 children"), "{:?}", app.message());
+    top.wait().unwrap();
+    kid.wait().unwrap();
+    assert!(other.try_wait().unwrap().is_none(), "the other process still runs");
+    other.kill().unwrap();
+    other.wait().unwrap();
+}

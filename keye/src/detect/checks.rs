@@ -296,7 +296,9 @@ impl Engine {
                 continue;
             }
             // Read with the other checks; until then, next time.
-            let Some(t) = self.procs.get(&p.pid).filter(|t| t.start == p.start && t.exe.is_some()) else { continue };
+            let Some(t) = self.procs.get(&p.pid).filter(|t| t.start == Some(p.start) && t.exe.is_some()) else {
+                continue;
+            };
             let exe = t.exe.clone().flatten();
             self.seen.baseline.insert((p.pid, p.start));
             let Some(exe) = exe else { continue };

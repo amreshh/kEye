@@ -7,9 +7,11 @@
 //! Counters (bytes per process and per socket, the block-latency histogram)
 //! are aggregated in hash maps that userspace reads about once a second.
 //! Only *rare* events go through ring buffers: exec and exit through
-//! `EVENTS`, each starting with an [`EventHeader`] whose `kind` says which
-//! struct follows, and the first payload bytes of each socket's traffic
-//! through `FLOWS`, as a [`FlowHeader`] and the bytes.
+//! `EVENTS`, and files, ptrace and credentials through `SEC_EVENTS`, each
+//! starting with an [`EventHeader`] whose `kind` says which struct follows;
+//! and the first payload bytes of each socket's traffic through `FLOWS`, as
+//! a [`FlowHeader`] and the bytes. What a full ring has no room for is
+//! counted in `LOST`.
 
 #![no_std]
 
@@ -44,15 +46,34 @@ pub const TASK_COMM_LEN: usize = 16;
 /// Bytes of the executed file name kept in an [`ExecEvent`].
 pub const FILENAME_LEN: usize = 128;
 
-/// Bytes of the argument list kept in an [`ExecEvent`].
+/// Bytes of the argument list kept in an [`ExecEvent`], and in the
+/// [`ExecLongEvent`] sent instead when they don't fit.
 pub const ARGS_LEN: usize = 256;
+pub const ARGS_LONG_LEN: usize = 4096;
 
-/// Name of the ring buffer map the programs write events into.
+/// Name of the ring buffer map that exec and exit events go into.
 pub const EVENTS_MAP: &str = "EVENTS";
 
 /// Size of the events ring buffer in bytes (a power of two, multiple of the
-/// page size): about 2400 exec events between two reads.
+/// page size): about 2000 processes between two reads.
 pub const EVENTS_RING_BYTES: u32 = 1024 * 1024;
+
+/// The ring buffer of the file, ptrace and credential events: one of its
+/// own, so that starting many processes cannot crowd them out.
+pub const SEC_EVENTS_MAP: &str = "SEC_EVENTS";
+pub const SEC_EVENTS_RING_BYTES: u32 = 1024 * 1024;
+
+/// Per CPU, how many events each ring had no room for; [`lost`] says which
+/// entry is whose.
+pub const LOST_MAP: &str = "LOST";
+
+/// Index of each ring's count in [`LOST_MAP`].
+pub mod lost {
+    pub const EVENTS: u32 = 0;
+    pub const SEC_EVENTS: u32 = 1;
+    pub const FLOWS: u32 = 2;
+    pub const COUNT: u32 = 3;
+}
 
 /// Per-process network byte counters: `tgid → NetBytes`.
 pub const NET_BYTES_MAP: &str = "NET_BYTES";
@@ -97,6 +118,7 @@ pub enum EventKind {
     Ptrace = 4,
     Cred = 5,
     Cwd = 6,
+    Exe = 7,
 }
 
 impl EventKind {
@@ -108,6 +130,7 @@ impl EventKind {
             4 => Some(Self::Ptrace),
             5 => Some(Self::Cred),
             6 => Some(Self::Cwd),
+            7 => Some(Self::Exe),
             _ => None,
         }
     }
@@ -185,7 +208,9 @@ pub struct FileEvent {
     pub level: u8,
     /// Levels filled in `names` and `inos`.
     pub depth: u8,
-    pub _pad: u32,
+    /// Parent's tgid, or 0: whose program a process runs that was forked
+    /// and never ran one itself.
+    pub ppid: u32,
     pub comm: [u8; TASK_COMM_LEN],
     /// Inode numbers: the file, its folder, and up.
     pub inos: [u64; FILE_DEPTH],
@@ -235,10 +260,15 @@ pub struct EventHeader {
     pub ts_ns: u64,
 }
 
-/// A process image was replaced (`execve`).
+/// Bytes of the program file's own name kept in an [`ExecHead`].
+pub const EXE_NAME_LEN: usize = 32;
+
+/// A process image was replaced (`execve`): an [`ExecEvent`] or, with long
+/// arguments, an [`ExecLongEvent`] starts with this, and the arguments
+/// follow.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct ExecEvent {
+pub struct ExecHead {
     pub header: EventHeader,
     /// Parent's tgid, or 0 if the kernel offset was not available.
     pub ppid: u32,
@@ -246,12 +276,29 @@ pub struct ExecEvent {
     pub comm: [u8; TASK_COMM_LEN],
     /// NUL-terminated path passed to exec (may be truncated).
     pub filename: [u8; FILENAME_LEN],
-    /// How many bytes of `args` are valid.
+    /// Boot-time ns when the process started, or 0 if unknown.
+    pub start_ns: u64,
+    /// Who owns the program's file, or `u32::MAX` if unknown. Unlike the
+    /// path, nobody can make this up in a mount namespace.
+    pub exe_uid: u32,
+    /// How many bytes of the arguments are valid.
     pub args_len: u32,
-    pub _pad: u32,
-    /// The new program's argv, NUL-separated (may be truncated).
-    pub args: [u8; ARGS_LEN],
+    /// The program file's own name, whatever links led to it. For a script
+    /// it is its interpreter's.
+    pub exe_name: [u8; EXE_NAME_LEN],
 }
+
+/// An exec with up to `N` bytes of arguments.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExecRecord<const N: usize> {
+    pub head: ExecHead,
+    /// The new program's argv, NUL-separated (may be truncated).
+    pub args: [u8; N],
+}
+
+pub type ExecEvent = ExecRecord<ARGS_LEN>;
+pub type ExecLongEvent = ExecRecord<ARGS_LONG_LEN>;
 
 /// Levels a [`CwdEvent`] carries, and bytes of each one's name.
 pub const CWD_DEPTH: usize = 12;
@@ -264,6 +311,11 @@ pub const CWD_NAME_LEN: usize = 64;
 /// The names lead to the root of the folder's filesystem, not across
 /// mounts: `dev` says which filesystem, and userspace knows where it is
 /// mounted.
+///
+/// With the kind [`EventKind::Exe`], the program's file itself: its name
+/// and then its folders'. Sent before the exec event of a program in a
+/// world-writable folder, which the path in that may not show: it can lead
+/// there through a link.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CwdEvent {
@@ -279,7 +331,7 @@ pub struct CwdEvent {
     pub names: [[u8; CWD_NAME_LEN]; CWD_DEPTH],
 }
 
-/// A thread group leader exited.
+/// A process ended: its last thread exited.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ExitEvent {
@@ -288,7 +340,7 @@ pub struct ExitEvent {
     /// Raw `task_struct.exit_code`: `(status << 8) | signal`, or `u32::MAX`
     /// if the kernel offset was not available.
     pub exit_code: u32,
-    /// Boot-time ns when the task started, or 0 if unknown.
+    /// Boot-time ns when the process started, or 0 if unknown.
     pub start_ns: u64,
     pub comm: [u8; TASK_COMM_LEN],
 }
@@ -390,6 +442,11 @@ pub struct LatKey {
 pub mod offsets {
     pub const UNKNOWN: u32 = u32::MAX;
 
+    /// `(global name, function, parameter)`: where a function that a
+    /// program attaches to takes an argument, counted from 0. Linux 7.4
+    /// put one more before `security_inode_symlink`'s.
+    pub const ARGS: &[(&str, &str, &str)] = &[("ARG_SYMLINK_DENTRY", "security_inode_symlink", "dentry")];
+
     /// `(global name, struct, member path)`; the path goes through
     /// anonymous structs and unions on its own.
     pub const ALL: &[(&str, &str, &str)] = &[
@@ -397,7 +454,13 @@ pub mod offsets {
         ("OFF_TASK_REAL_PARENT", "task_struct", "real_parent"),
         ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
         ("OFF_TASK_START_BOOTTIME", "task_struct", "start_boottime"),
+        ("OFF_TASK_COMM", "task_struct", "comm"),
+        ("OFF_TASK_LEADER", "task_struct", "group_leader"),
+        ("OFF_TASK_SIGNAL", "task_struct", "signal"),
+        ("OFF_SIGNAL_LIVE", "signal_struct", "live"),
+        ("OFF_SIGNAL_FLAGS", "signal_struct", "flags"),
         ("OFF_TASK_MM", "task_struct", "mm"),
+        ("OFF_MM_EXE_FILE", "mm_struct", "exe_file"),
         ("OFF_MM_ARG_START", "mm_struct", "arg_start"),
         ("OFF_MM_ARG_END", "mm_struct", "arg_end"),
         ("OFF_BPRM_FILENAME", "linux_binprm", "filename"),
@@ -417,6 +480,7 @@ pub mod offsets {
         ("OFF_DENTRY_INODE", "dentry", "d_inode"),
         ("OFF_INODE_INO", "inode", "i_ino"),
         ("OFF_INODE_MODE", "inode", "i_mode"),
+        ("OFF_INODE_UID", "inode", "i_uid"),
         ("OFF_TASK_REAL_CRED", "task_struct", "real_cred"),
         ("OFF_CRED_UID", "cred", "uid"),
         ("OFF_CRED_SUID", "cred", "suid"),
@@ -435,7 +499,8 @@ mod user {
     // SAFETY: all of these are #[repr(C)] and made of integers and byte
     // arrays only, so every bit pattern is a valid value.
     unsafe impl aya::Pod for super::EventHeader {}
-    unsafe impl aya::Pod for super::ExecEvent {}
+    unsafe impl aya::Pod for super::ExecHead {}
+    unsafe impl<const N: usize> aya::Pod for super::ExecRecord<N> {}
     unsafe impl aya::Pod for super::ExitEvent {}
     unsafe impl aya::Pod for super::CwdEvent {}
     unsafe impl aya::Pod for super::NetBytes {}
@@ -461,7 +526,10 @@ mod tests {
     #[test]
     fn layouts_have_no_hidden_padding() {
         assert_eq!(size_of::<EventHeader>(), 16);
-        assert_eq!(size_of::<ExecEvent>(), 16 + 4 + 4 + TASK_COMM_LEN + FILENAME_LEN + 8 + ARGS_LEN);
+        let head = 16 + 4 + 4 + TASK_COMM_LEN + FILENAME_LEN + 8 + 4 + 4 + EXE_NAME_LEN;
+        assert_eq!(size_of::<ExecHead>(), head);
+        assert_eq!(size_of::<ExecEvent>(), head + ARGS_LEN);
+        assert_eq!(size_of::<ExecLongEvent>(), head + ARGS_LONG_LEN);
         assert_eq!(size_of::<ExitEvent>(), 16 + 4 + 4 + 8 + TASK_COMM_LEN);
         assert_eq!(size_of::<CwdEvent>(), 16 + 8 + CWD_DEPTH * CWD_NAME_LEN);
         assert_eq!(size_of::<NetBytes>(), 32);

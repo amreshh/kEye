@@ -69,6 +69,47 @@ fn exec(pid: u32, ppid: u32, uid: u32, comm: &str, file: &str, argv: &[&str]) ->
         comm: comm.into(),
         file: file.into(),
         argv: argv.iter().map(|a| a.to_string()).collect(),
+        start_ns: 0,
+        program: root_program(file),
+    }
+}
+
+/// What the kernel says of `file` when it is what it seems: root's, and
+/// not a link.
+fn root_program(file: &str) -> Program {
+    Program { owner: Some(0), name: file.rsplit('/').next().unwrap().into(), shared: None }
+}
+
+/// `ev`, of a process that started at `ticks`.
+fn started(mut ev: SecEvent, ticks: u64) -> SecEvent {
+    match &mut ev {
+        SecEvent::Exec { start_ns, .. } | SecEvent::Exit { start_ns, .. } => *start_ns = ticks * (S / 100),
+        _ => unreachable!(),
+    }
+    ev
+}
+
+/// `ev`, running this file.
+fn running(mut ev: SecEvent, owner: u32, name: &str, shared: Option<&str>) -> SecEvent {
+    let SecEvent::Exec { program, .. } = &mut ev else { unreachable!() };
+    *program = Program { owner: Some(owner), name: name.into(), shared: shared.map(Into::into) };
+    ev
+}
+
+/// Creates a file in /etc/cron.d.
+fn cron_write(pid: u32, ppid: u32, uid: u32, comm: &str) -> SecEvent {
+    SecEvent::File {
+        ts: 99 * S,
+        pid,
+        ppid,
+        uid,
+        comm: comm.into(),
+        op: file_op::CREATE,
+        kind: 0,
+        level: 1,
+        inos: vec![555, 100, 2],
+        names: ["job", "cron.d", "etc", "/"].map(String::from).to_vec(),
+        flags: 0,
     }
 }
 
@@ -184,6 +225,7 @@ fn persistence_writes() {
     let file = |pid, uid, comm: &str, inos: &[u64], names: &[&str], level| SecEvent::File {
         ts: 99 * S,
         pid,
+        ppid: 1,
         uid,
         comm: comm.into(),
         op: file_op::CREATE,
@@ -196,8 +238,9 @@ fn persistence_writes() {
     e.update(
         &mut s,
         inputs(vec![
+            exec(5_004_000, 1, 0, "pacman", "/usr/bin/pacman", &["pacman", "-Syu"]),
             file(9140, 33, "sh", &[555, 100, 2], &["kw", "cron.d", "etc", "/"], 1),
-            file(4000, 0, "pacman", &[556, 100, 2], &["pkg-job", "cron.d", "etc", "/"], 1),
+            file(5_004_000, 0, "pacman", &[556, 100, 2], &["pkg-job", "cron.d", "etc", "/"], 1),
             file(4001, 1000, "vim", &[200, 3], &[".bashrc", "dev"], 0),
         ]),
     );
@@ -606,4 +649,142 @@ fn a_program_that_is_only_called_sudo_is_no_elevation() {
     // The path is right in both: a mount namespace can fake it.
     e.update(&mut s, inputs(vec![cred(601), sudo(601), sudo(602)]));
     assert_eq!(pids(&s), [601, 600]);
+}
+
+/// A process that started at `ticks`, in the process list.
+fn since(mut p: Proc, ticks: u64) -> Proc {
+    p.start = ticks;
+    p
+}
+
+#[test]
+fn an_exec_event_and_the_process_list_raise_one_alert() {
+    let mut e = engine();
+    let mut s = snap();
+    // Its start as the kernel gives it, and as /proc does.
+    s.procs.list.push(since(proc_(5_000_001, 815, 33, "sh", "sh"), 4321));
+    let ev = started(exec(5_000_001, 815, 33, "sh", "/bin/sh", &["sh"]), 4321);
+    e.update(&mut s, inputs(vec![ev]));
+    e.update(&mut s, inputs(vec![]));
+    assert_eq!(rules_of(&s, 5_000_001), ["shell-from-service"]);
+}
+
+#[test]
+fn a_real_program_in_tmp_raises_one_alert() {
+    let dir = std::env::temp_dir().join(format!("keye-tests-once-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("nap");
+    std::fs::copy("/bin/sleep", &file).unwrap();
+    let mut child = std::process::Command::new(&file).arg("30").spawn().unwrap();
+    let pid = child.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start = crate::sys::parse_stat(&stat).unwrap().start;
+    let path = file.display().to_string();
+    let mut e = engine();
+    let mut s = Snapshot::default();
+    s.procs.list.push(since(proc_(pid, 1, 1000, "nap", &path), start));
+    e.update(&mut s, inputs(vec![started(exec(pid, 1, 1000, "nap", &path, &[&path, "30"]), start)]));
+    let first = rules_of(&s, pid);
+    e.update(&mut s, inputs(vec![]));
+    let _ = child.kill();
+    let _ = child.wait();
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Where the temp folder is another one, neither sighting is an alert.
+    let want: &[&str] = if rules::in_tmp(&path) { &["exec-from-tmp"] } else { &[] };
+    assert_eq!(
+        (first, rules_of(&s, pid)),
+        (want.iter().map(|r| r.to_string()).collect(), want.iter().map(|r| r.to_string()).collect())
+    );
+}
+
+#[test]
+fn a_reused_pid_is_another_process() {
+    let mut e = engine();
+    let mut s = snap();
+    let pid = 5_000_002;
+    let run = |file: &str, ticks| started(exec(pid, 9140, 33, "x", file, &["x"]), ticks);
+    let end = |ticks| started(SecEvent::Exit { ts: 99 * S, pid, start_ns: 0, code: 0 }, ticks);
+    // Both within one refresh, so /proc never showed either.
+    e.update(&mut s, inputs(vec![run("/tmp/a", 100), end(100), run("/tmp/b", 200), end(200)]));
+    let found: Vec<_> = s.alerts.list.iter().filter(|a| a.pid == pid).map(|a| a.reason.clone()).collect();
+    assert_eq!(found.len(), 2, "{found:?}");
+    // Also where the kernel did not say when they started.
+    let mut e = engine();
+    let mut s = snap();
+    e.update(&mut s, inputs(vec![run("/tmp/a", 0), end(0), run("/tmp/b", 0)]));
+    assert_eq!(rules_of(&s, pid).len(), 2);
+}
+
+#[test]
+fn a_link_to_a_program_in_tmp() {
+    let mut e = engine();
+    let mut s = snap();
+    let ev = exec(5_000_003, 9140, 1000, "tool", "/home/dev/bin/tool", &["tool"]);
+    e.update(&mut s, inputs(vec![running(ev, 1000, "payload", Some("/tmp/.x/payload"))]));
+    let a = s.alerts.list.iter().find(|a| a.rule == "exec-from-tmp").expect("an alert");
+    assert!(a.reason.contains("/tmp/.x/payload, started as /home/dev/bin/tool"), "{}", a.reason);
+}
+
+#[test]
+fn a_name_excuses_nothing() {
+    let wrote = |events: Vec<SecEvent>| {
+        let mut e = engine();
+        let mut s = snap();
+        e.update(&mut s, inputs(events));
+        s.alerts.list.iter().filter(|a| a.rule == "persistence-write").count()
+    };
+    let pid = 5_000_010;
+    let apt = |uid| exec(pid, 1, uid, "apt", "/usr/bin/apt", &["apt", "install", "x"]);
+    assert_eq!(wrote(vec![apt(0), cron_write(pid, 1, 0, "apt")]), 0, "the real one");
+    // One of its workers, forked, which ran no program itself.
+    assert_eq!(wrote(vec![apt(0), cron_write(pid + 1, pid, 0, "apt")]), 0);
+    // A program of a user's called that, and a link of theirs to root's.
+    let fake = |owner, name: &str| running(exec(pid, 1, 0, "apt", "/home/dev/apt", &["apt"]), owner, name, None);
+    assert_eq!(wrote(vec![fake(1000, "apt"), cron_write(pid, 1, 0, "apt")]), 1);
+    assert_eq!(wrote(vec![fake(0, "python3.13"), cron_write(pid, 1, 0, "apt")]), 1);
+    // One that only calls itself that (prctl).
+    let evil = running(exec(pid, 1, 0, "evil", "/home/dev/evil", &["evil"]), 1000, "evil", None);
+    assert_eq!(wrote(vec![evil, cron_write(pid, 1, 0, "systemd")]), 1);
+    // Root's scripts, by their path; a user can put one at any path.
+    let script = |uid| {
+        let ev = exec(pid, 1, uid, "unattended-upgr", "/usr/bin/unattended-upgrade", &["python3"]);
+        running(ev, 0, "python3.13", None)
+    };
+    assert_eq!(wrote(vec![script(0), cron_write(pid, 1, 0, "unattended-upgr")]), 0);
+    assert_eq!(wrote(vec![script(1000), cron_write(pid, 1, 1000, "unattended-upgr")]), 1);
+}
+
+#[test]
+fn a_false_debugger_is_an_attach() {
+    let attach = |program: Option<SecEvent>, comm: &str, target: &str| {
+        let mut e = engine();
+        let mut s = snap();
+        s.procs.list.push(proc_(5_000_021, 1, 1000, target, target));
+        let pt = SecEvent::Ptrace { ts: 99 * S, pid: 5_000_020, uid: 1000, comm: comm.into(), target: 5_000_021 };
+        e.update(&mut s, inputs(program.into_iter().chain([pt]).collect()));
+        s.alerts.list.iter().filter(|a| a.rule == "ptrace-attach").count()
+    };
+    let run = |comm: &str, file: &str| exec(5_000_020, 1, 1000, comm, file, &[comm]);
+    let own = |comm: &str, file: &str| running(run(comm, file), 1000, comm, None);
+    assert_eq!(attach(Some(run("gdb", "/usr/bin/gdb")), "gdb", "ssh-agent"), 0);
+    assert_eq!(attach(Some(own("gdb", "/home/dev/gdb")), "gdb", "ssh-agent"), 1);
+    assert_eq!(attach(Some(own("evil", "/home/dev/evil")), "gdb", "ssh-agent"), 1);
+    // A developer's own debugger, on their own program.
+    assert_eq!(attach(Some(own("dlv", "/home/dev/go/bin/dlv")), "dlv", "server"), 0);
+    assert_eq!(attach(Some(own("evil", "/home/dev/evil")), "evil", "server"), 1);
+}
+
+#[test]
+fn many_programs_started_forget_the_ended_first() {
+    let mut e = engine();
+    let mut s = snap();
+    let run = |pid| exec(pid, 1, 1000, "x", "/usr/bin/x", &["x"]);
+    let first = 6_000_000;
+    let mut events = vec![run(first)];
+    for pid in first + 1..first + 2 + MAX_EXECS as u32 {
+        events.extend([run(pid), SecEvent::Exit { ts: 99 * S, pid, start_ns: 0, code: 0 }]);
+    }
+    e.update(&mut s, inputs(events));
+    assert!(e.execs.len() <= MAX_EXECS && e.execs.len() > MAX_EXECS - EXECS_DROPPED - 2, "{}", e.execs.len());
+    assert!(e.execs.contains_key(&first), "still running");
 }

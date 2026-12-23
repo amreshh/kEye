@@ -151,7 +151,7 @@ impl Engine {
         let (sha256, sha_note, package, package_known) = match &exe {
             None => (None, Some("unreadable: needs root".to_string()), "unknown".to_string(), None),
             Some(path) => {
-                let key = if deleted { format!("{pid}:{}", track.start) } else { path.clone() };
+                let key = if deleted { format!("{pid}:{}", track.start.unwrap_or(0)) } else { path.clone() };
                 match self.inspect.get(&key, path, std::path::Path::new(&format!("/proc/{pid}/exe"))) {
                     None => (None, Some("hashing…".to_string()), "checking package db…".to_string(), None),
                     Some(f) => {

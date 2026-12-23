@@ -164,6 +164,7 @@ pub fn snapshot(tick: u64, clock: String) -> Snapshot {
             cpu_pct: 0.4,
             rss: (18.0 * MIB) as u64,
             refresh_ms: 1000,
+            lost: Default::default(),
         },
     }
 }
