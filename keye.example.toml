@@ -84,6 +84,8 @@ allowed_hosts = []                # hosts agents may upload to, * globs: ["githu
 
 [export]
 # jsonl = "~/.local/state/keye/alerts.jsonl"
+                                  # one JSON object per alert. Under sudo it is written
+                                  # as you, so the folder has to be one you can write to
 syslog = false
 notify = "off"                    # desktop notifications (notify-send) for alerts this
                                   # severe and worse: "high", "medium", "low" or "off".

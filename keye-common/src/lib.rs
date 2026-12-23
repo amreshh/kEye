@@ -96,6 +96,7 @@ pub enum EventKind {
     File = 3,
     Ptrace = 4,
     Cred = 5,
+    Cwd = 6,
 }
 
 impl EventKind {
@@ -106,6 +107,7 @@ impl EventKind {
             3 => Some(Self::File),
             4 => Some(Self::Ptrace),
             5 => Some(Self::Cred),
+            6 => Some(Self::Cwd),
             _ => None,
         }
     }
@@ -251,6 +253,32 @@ pub struct ExecEvent {
     pub args: [u8; ARGS_LEN],
 }
 
+/// Levels a [`CwdEvent`] carries, and bytes of each one's name.
+pub const CWD_DEPTH: usize = 12;
+pub const CWD_NAME_LEN: usize = 64;
+
+/// The folder a process is in, sent just before its [`ExecEvent`] when the
+/// path in that is relative (`./x`): by the time userspace reads the
+/// event, the process may be gone and its `/proc/<pid>/cwd` with it.
+///
+/// The names lead to the root of the folder's filesystem, not across
+/// mounts: `dev` says which filesystem, and userspace knows where it is
+/// mounted.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CwdEvent {
+    pub header: EventHeader,
+    /// `super_block.s_dev`: `major << 20 | minor`.
+    pub dev: u32,
+    /// Names filled in.
+    pub depth: u8,
+    /// 1 when the names reach the filesystem's root.
+    pub whole: u8,
+    pub _pad: u16,
+    /// Folder names from the innermost up, NUL-terminated (truncated).
+    pub names: [[u8; CWD_NAME_LEN]; CWD_DEPTH],
+}
+
 /// A thread group leader exited.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -382,6 +410,10 @@ pub mod offsets {
         ("OFF_FILE_FLAGS", "file", "f_flags"),
         ("OFF_DENTRY_PARENT", "dentry", "d_parent"),
         ("OFF_DENTRY_NAME", "dentry", "d_name.name"),
+        ("OFF_DENTRY_SB", "dentry", "d_sb"),
+        ("OFF_SB_DEV", "super_block", "s_dev"),
+        ("OFF_TASK_FS", "task_struct", "fs"),
+        ("OFF_FS_PWD_DENTRY", "fs_struct", "pwd.dentry"),
         ("OFF_DENTRY_INODE", "dentry", "d_inode"),
         ("OFF_INODE_INO", "inode", "i_ino"),
         ("OFF_INODE_MODE", "inode", "i_mode"),
@@ -405,6 +437,7 @@ mod user {
     unsafe impl aya::Pod for super::EventHeader {}
     unsafe impl aya::Pod for super::ExecEvent {}
     unsafe impl aya::Pod for super::ExitEvent {}
+    unsafe impl aya::Pod for super::CwdEvent {}
     unsafe impl aya::Pod for super::NetBytes {}
     unsafe impl aya::Pod for super::LatKey {}
     unsafe impl aya::Pod for super::SockStats {}
@@ -430,6 +463,7 @@ mod tests {
         assert_eq!(size_of::<EventHeader>(), 16);
         assert_eq!(size_of::<ExecEvent>(), 16 + 4 + 4 + TASK_COMM_LEN + FILENAME_LEN + 8 + ARGS_LEN);
         assert_eq!(size_of::<ExitEvent>(), 16 + 4 + 4 + 8 + TASK_COMM_LEN);
+        assert_eq!(size_of::<CwdEvent>(), 16 + 8 + CWD_DEPTH * CWD_NAME_LEN);
         assert_eq!(size_of::<NetBytes>(), 32);
         assert_eq!(size_of::<LatKey>(), 8);
         assert_eq!(size_of::<SockStats>(), 8 + 8 + 4 + 4 + TASK_COMM_LEN);

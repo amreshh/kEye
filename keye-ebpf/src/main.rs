@@ -1,6 +1,7 @@
 //! kEye's eBPF programs.
 //!
-//! - exec and exit of processes, sent through the `EVENTS` ring buffer;
+//! - exec and exit of processes, sent through the `EVENTS` ring buffer, and
+//!   the folder an exec by a relative path happened in;
 //! - TCP and UDP bytes per process, counted in `NET_BYTES`, and per socket,
 //!   with the socket's owner, in `SOCKS`: from the socket layer's
 //!   tracepoints, or where a kernel has none, from `tcp_sendmsg` and the
@@ -40,10 +41,11 @@ use aya_ebpf::macros::{btf_tracepoint, cgroup_skb, fentry, fexit, lsm, map};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{BtfTracePointContext, FEntryContext, FExitContext, LsmContext, SkBuffContext};
 use keye_common::{
-    ARGS_LEN, CredEvent, EVENTS_RING_BYTES, EventHeader, EventKind, ExecEvent, ExitEvent, FILE_DEPTH, FLOWS_RING_BYTES,
-    FileEvent, FlowHeader, FlowSample, LAT_MAX_ENTRIES, LAT_SLOTS, LatKey, NET_MAX_ENTRIES, NetBytes, PROC_DEV,
-    PtraceEvent, SAMPLE_LEN, SAMPLED_MAX_ENTRIES, SAMPLES_PER_DIR, SOCKS_MAX_ENTRIES, SockStats, TASK_COMM_LEN,
-    TRACKED_MAX, WATCH_INODES_MAX, dir, file_op, net, offsets, tracked, watch,
+    ARGS_LEN, CWD_DEPTH, CredEvent, CwdEvent, EVENTS_RING_BYTES, EventHeader, EventKind, ExecEvent, ExitEvent,
+    FILE_DEPTH, FLOWS_RING_BYTES, FileEvent, FlowHeader, FlowSample, LAT_MAX_ENTRIES, LAT_SLOTS, LatKey,
+    NET_MAX_ENTRIES, NetBytes, PROC_DEV, PtraceEvent, SAMPLE_LEN, SAMPLED_MAX_ENTRIES, SAMPLES_PER_DIR,
+    SOCKS_MAX_ENTRIES, SockStats, TASK_COMM_LEN, TRACKED_MAX, WATCH_INODES_MAX, dir, file_op, net, offsets, tracked,
+    watch,
 };
 
 #[map]
@@ -129,6 +131,10 @@ offset_globals!(
     OFF_FILE_FLAGS,
     OFF_DENTRY_PARENT,
     OFF_DENTRY_NAME,
+    OFF_DENTRY_SB,
+    OFF_SB_DEV,
+    OFF_TASK_FS,
+    OFF_FS_PWD_DENTRY,
     OFF_DENTRY_INODE,
     OFF_INODE_INO,
     OFF_INODE_MODE,
@@ -201,11 +207,61 @@ static NET_ZERO: NetBytes = NetBytes { tcp_tx: 0, tcp_rx: 0, udp_tx: 0, udp_rx: 
 
 // ── exec / exit ─────────────────────────────────────────────────────────
 
+/// Sends a `CwdEvent` for the folder `task` is in.
+#[inline(always)]
+unsafe fn send_cwd(task: *const u8) {
+    unsafe {
+        let Some(fs) = read_at::<*const u8>(task, off(&OFF_TASK_FS)) else { return };
+        let Some(dentry) = read_at::<*const u8>(fs, off(&OFF_FS_PWD_DENTRY)) else { return };
+        let Some(sb) = read_at::<*const u8>(dentry, off(&OFF_DENTRY_SB)) else { return };
+        let Some(dev) = read_at::<u32>(sb, off(&OFF_SB_DEV)) else { return };
+        let Some(mut entry) = EVENTS.reserve::<CwdEvent>(0) else { return };
+        let ev = entry.as_mut_ptr();
+        (*ev).header =
+            EventHeader { kind: EventKind::Cwd as u32, tgid: current_tgid(), ts_ns: bpf_ktime_get_boot_ns() };
+        (*ev).dev = dev;
+        (*ev)._pad = 0;
+        let mut d = dentry;
+        let mut depth = 0u8;
+        let mut whole = 0u8;
+        for i in 0..CWD_DEPTH {
+            let p = dentry_parent(d);
+            if p.is_null() {
+                break;
+            }
+            // The root is its own parent, and has no name of use.
+            if p == d {
+                whole = 1;
+                break;
+            }
+            let name = &raw mut (*ev).names[i];
+            core::ptr::write_volatile(&raw mut (*name)[0], 0);
+            if let Some(s) = read_at::<*const u8>(d, off(&OFF_DENTRY_NAME)) {
+                let _ = bpf_probe_read_kernel_str_bytes(s, &mut *name);
+            }
+            depth = i as u8 + 1;
+            d = p;
+        }
+        (*ev).depth = depth;
+        (*ev).whole = whole;
+        entry.submit(0);
+    }
+}
+
 /// `sched_process_exec(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)`
 #[btf_tracepoint(function = "sched_process_exec")]
 pub fn sched_process_exec(ctx: BtfTracePointContext) -> i32 {
     let task: *const u8 = ctx.arg(0);
     let bprm: *const u8 = ctx.arg(2);
+    // First, so that userspace has the folder when it reads the exec.
+    unsafe {
+        if let Some(name) = read_at::<*const u8>(bprm, off(&OFF_BPRM_FILENAME))
+            && let Some(first) = read_at::<u8>(name, 0)
+            && first != b'/'
+        {
+            send_cwd(task);
+        }
+    }
     let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else { return 0 };
     let ev = entry.as_mut_ptr();
     unsafe {

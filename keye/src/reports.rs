@@ -1,11 +1,11 @@
 //! Files kEye writes when asked: process reports (`e` on a flagged
 //! process). They go to `$XDG_STATE_HOME/keye/reports`, or
 //! `~/.local/state/keye/reports`; under `sudo`, to the invoking user's,
-//! owned by them.
+//! written as them ([`crate::write`]).
 
 use std::path::{Path, PathBuf};
 
-use crate::users;
+use crate::{users, write};
 
 /// Where reports go.
 pub fn dir() -> Option<PathBuf> {
@@ -23,42 +23,17 @@ pub fn save(name: &str, text: &str) -> Result<PathBuf, String> {
     save_in(&dir, name, text)
 }
 
+/// Creates `dir` and writes `text` to `name` in it, as the invoking user.
 pub fn save_in(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
     use std::io::Write as _;
-    create_dirs(dir)?;
     let path = dir.join(name);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    give_to_invoker(&path);
+    write::as_invoker(|| {
+        std::fs::create_dir_all(dir)?;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(text.as_bytes())
+    })
+    .and_then(|r| r)
+    .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
-}
-
-/// Creates `dir` and its missing parents; under sudo they belong to the
-/// invoking user, like their home.
-pub fn create_dirs(dir: &Path) -> Result<(), String> {
-    let mut missing = Vec::new();
-    let mut d = Some(dir);
-    while let Some(p) = d
-        && !p.exists()
-    {
-        missing.push(p.to_path_buf());
-        d = p.parent();
-    }
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for p in missing.iter().rev() {
-        give_to_invoker(p);
-    }
-    Ok(())
-}
-
-pub fn give_to_invoker(path: &Path) {
-    if let Some((uid, gid)) = users::invoking_ids() {
-        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-    }
 }
 
 /// A process name made safe for a file name.

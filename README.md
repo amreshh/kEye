@@ -41,6 +41,7 @@
 - [Access and permissions](#access-and-permissions)
 - [Checking the eBPF side](#checking-the-ebpf-side)
 - [Its own cost](#its-own-cost)
+- [Forged log lines](#forged-log-lines)
 - [Not done yet](#not-done-yet)
 - [License](#license)
 
@@ -149,7 +150,8 @@ panels that sit side by side stack, and the focused one gets the room.
   technique and reason; Enter opens the flagged process, `a` allowlists.
 - **Security** (`X`): listening ports, with new ones marked; logins and
   sessions (sshd, su, sudo, new TTYs), read from the journal's files
-  directly; file integrity; privilege changes; the DNS log; kernel events
+  directly, leaving out lines another program logged under their names
+  (see [Forged log lines](#forged-log-lines)); file integrity; privilege changes; the DNS log; kernel events
   (module loads, eBPF programs, sysctl changes); and the state of sandboxes
   and the baseline.
 - **Containers and sandboxes** (`C`): Docker, Podman, Kubernetes,
@@ -285,14 +287,24 @@ sudo keye --daemon --record /var/lib/keye/night.keye
 connections, alerts, containers, agents and security panels. A desktop
 with 150 processes takes about 13 KB a sample in /proc-only mode, near
 50 MB an hour at the default 1 s, and more with eBPF's connections and DNS
-log; `-i 5` takes a fifth. Pausing kEye pauses the recording. kEye never records over a file,
-and only its owner can read one: it holds command lines.
+log; `-i 5` takes a fifth. Pausing kEye pauses the recording. kEye never
+records over a file, and only its owner can read one: it holds command
+lines. Under sudo that is you, or root for a file in a folder you can't
+write to.
+
+With **`--daemon`** the recording outlives a restart: kEye goes on in the
+same file. When that one is full, or has another interval or format, it
+becomes `night.keye.1` and a new one starts. kEye keeps up to three such
+files and deletes the oldest when it needs the room: `--record-limit`
+(`2G` unless you set it) is the most all of them take, and `off` is no
+limit.
 
 **Replay** shows a recording on every screen as it was, at the pace it was
 recorded, with its time in the header. `[` `]` step a sample, `{` `}` a
 minute, and `p` pauses as usual. Nothing in a replay acts on processes,
 and a process's details are there only for the one selected while
-recording. A recording plays in the kEye version that made it.
+recording. A recording plays in every kEye version that has its format; one
+with another format says which version made it.
 
 **`--daemon`** runs kEye without the screen: it samples and runs detection
 as the TUI does, so alerts still go to `[export]`, writes each new alert to
@@ -313,6 +325,8 @@ it and SIGHUP reads keye.toml again.
 | `--no-ebpf` | off: don't load the eBPF programs (/proc-only mode) |
 | `--demo` | off: made-up data from the mockup |
 | `--check` | load the eBPF programs, run a self-test, report and exit |
+| `--record FILE` | keep every sample in FILE (see [Record, replay and run headless](#record-replay-and-run-headless)) |
+| `--record-limit SIZE` | `2G`: the most the recordings of `--daemon` may take; `off` for no limit |
 | `--bench[=SECS]` | measure kEye's own CPU and memory for SECS (default 30), without the UI, and exit (see [Its own cost](#its-own-cost)) |
 
 `KEYE_COLORS=256` or `KEYE_COLORS=truecolor` overrides colour detection.
@@ -321,7 +335,9 @@ The config file is optional. Copy [`keye.example.toml`](keye.example.toml),
 which lists every setting with its default and what it does, to
 `~/.config/keye/keye.toml` and edit it; `R` reloads it while kEye runs, and
 F1 shows whether it loaded. Under sudo, kEye reads the config of the user
-who ran sudo.
+who ran sudo, and writes its own files (the baseline, reports, the alert
+log, keye.toml) with that user's access, not root's. An alert log in
+`/var/log` therefore needs a folder there that the user can write to.
 
 | Setting | Default |
 |---|---|
@@ -438,7 +454,8 @@ sudo ./target/release/keye --check
 ```
 
 `--check` loads and attaches every eBPF program and reports each one. Then
-it runs a self-test: it starts processes, sends data over loopback TCP and
+it runs a self-test: it starts processes (one by a relative path, from a
+temp folder), sends data over loopback TCP and
 UDP, and writes 1 MiB to `/var/tmp`, in known amounts, and checks that the
 programs report exactly that. Without privileges it still checks the kernel
 side: BTF, the kernel struct offsets kEye needs, and whether the hooks it
@@ -471,6 +488,22 @@ memory. It exits with 1 when kEye goes over its budget: 1% of one core and
 programs run in the kernel, in the processes they watch, so their time
 isn't in kEye's: `sudo sysctl kernel.bpf_stats_enabled=1`, then
 `sudo bpftool prog show`, shows it.
+
+## Forged log lines
+
+Any local user can log under any program's name, `sshd` included. kEye
+believes a line in the journal when the kernel told journald that root sent
+it, as sshd does. sudo and pkexec log as the user who runs them, so there
+it goes by their binary's path. A user can fake that path in a mount
+namespace, so with eBPF kEye also wants to have seen the kernel make that
+process root.
+
+What it can't check:
+
+- without eBPF, and for lines from before kEye started, a faked path passes
+  for sudo, su and pkexec;
+- `auth.log`, read only where there is no journal, doesn't say who wrote a
+  line. The logins panel and the alerts that rest on it say so.
 
 ## Not done yet
 

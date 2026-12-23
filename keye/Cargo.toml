@@ -24,3 +24,6 @@ miniz_oxide.workspace = true
 serde.workspace = true
 toml.workspace = true
 unicode-width.workspace = true
+
+[dev-dependencies]
+serde-reflection = "0.7.0"

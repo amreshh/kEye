@@ -88,6 +88,7 @@ pub struct ShortTracker {
     recent: VecDeque<Exited>,
     /// (when, parent, the exit).
     exits: VecDeque<(u64, u32, ChildExit)>,
+    paths: crate::execpath::Resolver,
 }
 
 fn exec_cmd(e: &ExecEvent) -> String {
@@ -183,7 +184,7 @@ impl ShortTracker {
         now_wall: i64,
         sec: &mut Vec<SecEvent>,
     ) {
-        use keye_common::{CredEvent, EventHeader, EventKind, FileEvent, PtraceEvent};
+        use keye_common::{CredEvent, CwdEvent, EventHeader, EventKind, FileEvent, PtraceEvent};
         if bytes.len() < size_of::<EventHeader>() {
             return;
         }
@@ -200,15 +201,20 @@ impl ShortTracker {
                     .filter(|a| !a.is_empty())
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect();
+                let file = self.paths.absolute(&text(&e.filename), e.header.tgid, e.ppid);
                 sec.push(SecEvent::Exec {
                     ts: e.header.ts_ns,
                     pid: e.header.tgid,
                     ppid: e.ppid,
                     uid: e.uid,
                     comm: text(&e.comm),
-                    file: text(&e.filename),
+                    file,
                     argv,
                 });
+            }
+            Some(EventKind::Cwd) if bytes.len() >= size_of::<CwdEvent>() => {
+                let e: CwdEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+                self.paths.cwd(&e);
             }
             Some(EventKind::Exit) if bytes.len() >= size_of::<ExitEvent>() => {
                 let e: ExitEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };

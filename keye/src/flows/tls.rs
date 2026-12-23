@@ -44,6 +44,10 @@ fn handshake(d: &[u8]) -> Option<(u8, &[u8])> {
     }
     let rec_len = u16::from_be_bytes([d[3], d[4]]) as usize;
     let rec = &d[5..d.len().min(5 + rec_len)];
+    // The record can say it is shorter than the message header.
+    if rec.len() < 4 {
+        return None;
+    }
     let len = u32::from_be_bytes([0, rec[1], rec[2], rec[3]]) as usize;
     Some((rec[0], &rec[4..rec.len().min(4 + len)]))
 }
@@ -290,6 +294,17 @@ pub mod tests {
         assert_eq!(cipher_name(s.cipher), ("3DES-CBC-SHA".to_string(), true));
         assert_eq!(cipher_name(0x1303), ("CHACHA20".to_string(), false));
         assert_eq!(cipher_name(0xbeef).0, "0xbeef");
+    }
+
+    #[test]
+    fn a_record_shorter_than_a_message_header() {
+        for len in 0..4u8 {
+            let d = [22, 3, 1, 0, len, 0, 0, 0, 0];
+            assert!(looks_like(&d));
+            assert_eq!(client_hello(&d), None);
+            assert_eq!(server_hello(&d), None);
+        }
+        assert_eq!(handshake(&[22, 3, 1, 0, 4, 1, 0, 0, 0]), Some((1, &[][..])));
     }
 
     #[test]

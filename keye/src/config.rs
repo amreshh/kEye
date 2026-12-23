@@ -6,12 +6,13 @@
 //! reported in the UI and the defaults are used; kEye never exits over it.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
-use crate::users;
+use crate::{users, write};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -428,45 +429,45 @@ pub fn parse(text: &str) -> Result<Config, String> {
 /// Changes the config file at `path` with `change`, which gets its text
 /// (a one-line header if there is no file yet) and returns the new text,
 /// or why it can't. The new text replaces the file in one rename, with
-/// the old file's owner and mode; under sudo a new file goes to the
-/// invoking user.
-pub fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+/// the old file's owner and mode. Under sudo it is done as the invoking
+/// user; a file `--config` names (`named`) that is not theirs to change,
+/// in /etc say, as root.
+pub fn edit(
+    path: &Path,
+    named: bool,
+    change: impl Fn(&str) -> Result<String, String> + Send + Sync,
+) -> Result<(), String> {
+    // The outer error is what as_invoker_or_root looks at, the inner one
+    // `change`'s.
+    let go = || edit_here(path, &change);
+    let done =
+        if named { write::as_invoker_or_root(go).map(|(r, _)| r) } else { write::as_invoker(go).and_then(|r| r) };
+    done.map_err(|e| format!("{}: {e}", path.display()))?
+}
+
+fn edit_here(path: &Path, change: impl Fn(&str) -> Result<String, String>) -> io::Result<Result<(), String>> {
     // A symlinked keye.toml (dotfiles) is written where it points, so the
-    // rename below replaces the file and not the link.
+    // rename replaces the file and not the link.
     let resolved = fs::canonicalize(path).ok();
     let path = resolved.as_deref().unwrap_or(path);
-    let existed = path.exists();
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            "# kEye config. Every key is optional; see keye.example.toml.\n".to_string()
+    let (text, old) = match fs::read_to_string(path) {
+        Ok(t) => (t, Some(fs::metadata(path)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            ("# kEye config. Every key is optional; see keye.example.toml.\n".to_string(), None)
         }
-        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        Err(e) => return Err(e),
     };
-    let new = change(&text)?;
-    if new == text {
-        return Ok(());
-    }
-    // The folders this creates, and only those, go to the sudo invoker:
-    // never one that was there (`/etc`).
-    let mut created: Vec<&Path> = Vec::new();
-    if let Some(dir) = path.parent() {
-        created = dir.ancestors().take_while(|d| !d.as_os_str().is_empty() && !d.exists()).collect();
-        fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    }
-    let tmp = path.with_extension("toml.keye-new");
-    fs::write(&tmp, &new).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    if existed && let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-        use std::os::unix::fs::MetadataExt;
-        let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-    } else if let Some((uid, gid)) = users::invoking_ids() {
-        let _ = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
-        for dir in created {
-            let _ = std::os::unix::fs::chown(dir, Some(uid), Some(gid));
+    let new = match change(&text) {
+        Ok(new) => new,
+        Err(e) => return Ok(Err(e)),
+    };
+    if new != text {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
         }
+        write::replace(path, &new, old.as_ref())?;
     }
-    fs::rename(&tmp, path).map_err(|e| format!("saving {}: {e}", path.display()))
+    Ok(Ok(()))
 }
 
 /// `text` with `theme = "<name>"` under `[ui]`: the line that sets it
@@ -565,11 +566,11 @@ mod tests {
         fs::write(&real, "[ui]\ntheme = \"nord\"\n").unwrap();
         let link = dir.join("keye.toml");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        edit(&link, |t| set_theme(t, ThemeName::Dracula)).unwrap();
+        edit(&link, false, |t| set_theme(t, ThemeName::Dracula)).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
         assert!(fs::read_to_string(&real).unwrap().contains("theme = \"dracula\""));
         // A new file in a new folder: the folder is made.
-        edit(&dir.join("new/keye.toml"), |t| set_theme(t, ThemeName::Nord)).unwrap();
+        edit(&dir.join("new/keye.toml"), false, |t| set_theme(t, ThemeName::Nord)).unwrap();
         assert!(dir.join("new/keye.toml").exists());
         let _ = fs::remove_dir_all(&dir);
     }

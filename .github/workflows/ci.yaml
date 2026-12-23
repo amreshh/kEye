@@ -234,6 +234,14 @@ jobs:
           cargo llvm-cov clean --workspace
           cargo llvm-cov --no-report --locked "${packages[@]}"
 
+      # The tests of what kEye writes under sudo, where it is root and the
+      # folders are the user's: nothing planted there may lead it to root's
+      # files. sudo passes on where the coverage goes.
+      - name: Tests as root
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=LLVM_PROFILE_FILE
+        run: cargo llvm-cov --no-report --locked -p keye -- --ignored as_root
+
       # How much of the code the tests run: a table in the run summary and the
       # pull request comment (.github/scripts/coverage-summary.py), and the
       # whole report, down to each line, as the coverage-report artifact.
