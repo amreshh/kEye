@@ -170,7 +170,7 @@ const MAIN_HELP: &[(&str, &str)] = &[
     ("C", "containers & sandboxes"),
     ("A", "AI agents"),
     ("D", "doctor: what kEye can see here, and how to see more"),
-    ("p", "pause updates"),
+    ("p", "pause the screen; kEye keeps watching and recording"),
     ("← →", "paused: move back and forth in time (Shift: 10 steps)"),
     ("R", "reload keye.toml and definition files"),
     ("T", "colour theme: ↑↓ preview, Enter uses it and saves it in keye.toml"),
@@ -238,6 +238,17 @@ fn split_line(buf: &mut Buffer, area: Rect, left: Line, right: Line) {
     put(buf, area.x, area.y, area.width.saturating_sub(rw + 2), &left);
 }
 
+/// `PAUSED · 2 new alerts`: only the screen is, and what it doesn't show.
+fn paused(app: &App) -> Vec<Span<'static>> {
+    let t = &app.theme;
+    let mut tag = vec![sp("PAUSED", t.bold(t.yellow))];
+    if app.missed_alerts > 0 {
+        let s = if app.missed_alerts == 1 { "" } else { "s" };
+        tag.push(sp(format!(" · {} new alert{s}", app.missed_alerts), t.bold(t.red)));
+    }
+    tag
+}
+
 /// `kEye 0.1.0  host  up 02:21  load 3.55 1.76 0.99  tasks 671 · 1 running`
 /// on the left; `probes off  alerts 0  rules 0 active  self 0.0% · 8M
 /// every 1s  16:15:09` on the right. Narrow, whole items go: the version,
@@ -279,10 +290,10 @@ pub fn header_main(buf: &mut Buffer, area: Rect, app: &App) {
         tags.push(sp("  ", Style::new()));
     }
     if app.paused {
-        tags.push(sp("PAUSED", t.bold(t.yellow)));
+        tags.extend(paused(app));
         tags.push(sp("  ", Style::new()));
     }
-    let probes = vec![
+    let mut probes = vec![
         sp("probes", dim),
         match &s.keye.probes {
             Probes::Attached(n) => sp(format!(" {n}"), t.fg(t.green)),
@@ -290,6 +301,11 @@ pub fn header_main(buf: &mut Buffer, area: Rect, app: &App) {
             Probes::Starting => sp(" …", dim),
         },
     ];
+    // Detection has not seen everything: the doctor says more.
+    let lost = s.keye.lost.events();
+    if lost > 0 {
+        probes.push(sp(format!(" · {} lost", fmt::count(lost)), t.bold(t.yellow)));
+    }
     let open = s.alerts.open();
     let high = s.alerts.list.iter().any(|a| !a.allowlisted && a.severity == crate::state::Severity::High);
     let alerts = vec![
@@ -383,10 +399,15 @@ pub fn header_sub(buf: &mut Buffer, area: Rect, app: &App, crumbs: Vec<Span<'_>>
     left.extend(crumbs);
     let left = Line::from(left);
     // The note on the right goes before the crumbs are cut.
-    let clock = sp(format!("  {}", app.snap.clock), t.fg(t.yellow));
-    let note_w: usize = right.iter().map(|s| s.width()).sum();
-    let mut r = if left.width() + note_w + clock.width() + 2 <= area.width as usize { right } else { Vec::new() };
-    r.push(clock);
+    let mut end = Vec::new();
+    if app.paused {
+        end.push(sp("  ", Style::new()));
+        end.extend(paused(app));
+    }
+    end.push(sp(format!("  {}", app.snap.clock), t.fg(t.yellow)));
+    let width = |spans: &[Span]| spans.iter().map(|s| s.width()).sum::<usize>();
+    let mut r = if left.width() + width(&right) + width(&end) + 2 <= area.width as usize { right } else { Vec::new() };
+    r.extend(end);
     split_line(buf, area, left, Line::from(r));
 }
 
@@ -579,6 +600,31 @@ mod tests {
             let c = &buf[(start + dx, y as u16)];
             assert!(!c.modifier.contains(ratatui::style::Modifier::BOLD), "{dx}: {c:?}");
         }
+    }
+
+    #[test]
+    fn says_what_was_lost_and_what_a_pause_hides() {
+        let mut app = demo_app();
+        assert!(!screen(&mut app, 200, 50).contains("lost"));
+        app.snap.keye.lost = crate::state::Lost { process: 1200, security: 34, flows: 5 };
+        app.on_key(key(KeyCode::Char('p')));
+        app.missed_alerts = 2;
+        let text = screen(&mut app, 200, 50);
+        let header = text.lines().next().unwrap();
+        assert!(header.contains("PAUSED · 2 new alerts") && header.contains("probes 9 · "), "{header}");
+        assert!(header.contains(" lost  alerts"), "{header}");
+        // On every screen, not just the main one.
+        for k in ['!', 'X', 'C', 'A', 'D'] {
+            app.on_key(key(KeyCode::Char(k)));
+            for w in [200, 80] {
+                let text = screen(&mut app, w, 50);
+                assert!(text.lines().next().unwrap().contains("PAUSED · 2 new alerts"), "{k} {w}: {text}");
+            }
+            app.on_key(key(KeyCode::Esc));
+        }
+        app.on_key(key(KeyCode::Char('D')));
+        let text = screen(&mut app, 200, 50);
+        assert!(text.contains("lost 1200 exec and exit, 34 file, ptrace and credential"), "{text}");
     }
 
     #[test]

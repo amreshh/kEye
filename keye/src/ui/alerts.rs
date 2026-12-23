@@ -17,16 +17,20 @@ pub const ALERTS_KEYS: &[(&str, &str)] = &[
     ("↑↓", "select"),
     ("Enter", "flagged detail"),
     ("a", "allowlist"),
+    ("p", "pause"),
     ("D", "sources"),
     ("q", "quit"),
 ];
 
 pub fn draw(buf: &mut Buffer, area: Rect, app: &App) {
     let t = &app.theme;
-    let al = &app.snap.alerts;
+    let al = app.alerts();
     let [head, body, foot] = super::screen_areas(area);
     let open = al.open();
-    super::header_sub(buf, head, app, vec![sp(" › ", t.fg(t.dim)), sp("alerts", Style::new())], Vec::new());
+    // A pause does not stop this list.
+    let note = if app.paused && !app.is_replay() && !app.is_demo() { "new alerts still show here" } else { "" };
+    let note = vec![sp(note, t.fg(t.dim))];
+    super::header_sub(buf, head, app, vec![sp(" › ", t.fg(t.dim)), sp("alerts", Style::new())], note);
     let allow = al.list.len() - open;
     let mut detail = format!("{open} open");
     if allow > 0 {
@@ -129,7 +133,7 @@ pub fn lineage(a: &Alert, room: usize) -> String {
 /// The doctor screen (D) lists them.
 fn sources_line(buf: &mut Buffer, area: Rect, app: &App) {
     let t = &app.theme;
-    let rows = &app.snap.alerts.sources.rows;
+    let rows = &app.alerts().sources.rows;
     let count = |h: Health| rows.iter().filter(|r| r.health == h).count();
     let (ok, err, off) = (count(Health::Ok) + count(Health::Warn), count(Health::Error), count(Health::Off));
     let mut spans = vec![sp("sources ", t.fg(t.dim))];

@@ -8,13 +8,15 @@
 
 #![cfg_attr(not(keye_ebpf), allow(dead_code))]
 
+mod queue;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use keye_common::{ARGS_LEN, ExecEvent, ExitEvent, LAT_SLOTS, LatKey, NetBytes, PROC_DEV, cstr_bytes};
+use keye_common::{ARGS_LEN, ExecHead, ExitEvent, LAT_SLOTS, LatKey, NetBytes, PROC_DEV, cstr_bytes};
 
-use crate::detect::{Hooks, SecEvent};
+use crate::detect::{Hooks, Program, SecEvent};
 use crate::flows::FlowTracker;
 use crate::fmt;
 use crate::state::{
@@ -79,6 +81,9 @@ struct Exited {
 /// process detail, and how many at most.
 const CHILD_EXITS_NS: u64 = 300_000_000_000;
 const CHILD_EXITS_MAX: usize = 4096;
+/// How many of the last exits a second event of the same one is looked for
+/// in: the last two threads of a process can end at the same moment.
+const SAME_EXIT: usize = 64;
 
 /// Pairs exec and exit events into the short-lived list, and keeps every
 /// exit for five minutes by parent.
@@ -88,14 +93,16 @@ pub struct ShortTracker {
     recent: VecDeque<Exited>,
     /// (when, parent, the exit).
     exits: VecDeque<(u64, u32, ChildExit)>,
+    /// The last processes that ended, by pid and start.
+    ended: VecDeque<(u32, u64)>,
     paths: crate::execpath::Resolver,
 }
 
-fn exec_cmd(e: &ExecEvent) -> String {
+/// What the lists show for a program: the start of a long command line.
+fn exec_cmd(e: &ExecHead, args: &[u8]) -> String {
     let comm = String::from_utf8_lossy(cstr_bytes(&e.comm)).into_owned();
-    let n = (e.args_len as usize).min(ARGS_LEN);
-    if n > 0 {
-        return crate::sys::format_cmdline(&e.args[..n], &comm);
+    if !args.is_empty() {
+        return crate::sys::format_cmdline(&args[..args.len().min(ARGS_LEN)], &comm);
     }
     let file = String::from_utf8_lossy(cstr_bytes(&e.filename)).into_owned();
     match file.rsplit('/').next() {
@@ -105,8 +112,21 @@ fn exec_cmd(e: &ExecEvent) -> String {
 }
 
 impl ShortTracker {
-    pub fn exec(&mut self, e: &ExecEvent) {
-        self.execs.insert(e.header.tgid, Exec { ts_ns: e.header.ts_ns, cmd: exec_cmd(e) });
+    pub fn exec(&mut self, e: &ExecHead, args: &[u8]) {
+        self.execs.insert(e.header.tgid, Exec { ts_ns: e.header.ts_ns, cmd: exec_cmd(e, args) });
+    }
+
+    /// Whether this process's end was reported already.
+    fn ended_before(&mut self, e: &ExitEvent) -> bool {
+        let key = (e.header.tgid, e.start_ns);
+        if e.start_ns != 0 && self.ended.contains(&key) {
+            return true;
+        }
+        self.ended.push_back(key);
+        if self.ended.len() > SAME_EXIT {
+            self.ended.pop_front();
+        }
+        false
     }
 
     /// `seen`: whether the process was in a /proc scan.
@@ -184,19 +204,15 @@ impl ShortTracker {
         now_wall: i64,
         sec: &mut Vec<SecEvent>,
     ) {
-        use keye_common::{CredEvent, CwdEvent, EventHeader, EventKind, FileEvent, PtraceEvent};
-        if bytes.len() < size_of::<EventHeader>() {
-            return;
-        }
+        use keye_common::{CredEvent, CwdEvent, EventKind, FileEvent, PtraceEvent};
+        let Some(header) = queue::header(bytes) else { return };
         let text = |b: &[u8]| String::from_utf8_lossy(cstr_bytes(b)).into_owned();
         // SAFETY: lengths are checked; the structs are plain integers and bytes.
-        let header: EventHeader = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
         match EventKind::from_u32(header.kind) {
-            Some(EventKind::Exec) if bytes.len() >= size_of::<ExecEvent>() => {
-                let e: ExecEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
-                self.exec(&e);
-                let n = (e.args_len as usize).min(ARGS_LEN);
-                let argv = e.args[..n]
+            Some(EventKind::Exec) => {
+                let Some((e, args)) = queue::exec(bytes) else { return };
+                self.exec(&e, args);
+                let argv = args
                     .split(|&b| b == 0)
                     .filter(|a| !a.is_empty())
                     .map(|a| String::from_utf8_lossy(a).into_owned())
@@ -210,7 +226,17 @@ impl ShortTracker {
                     comm: text(&e.comm),
                     file,
                     argv,
+                    start_ns: e.start_ns,
+                    program: Program {
+                        owner: (e.exe_uid != u32::MAX).then_some(e.exe_uid),
+                        name: text(&e.exe_name),
+                        path: self.paths.program(e.header.tgid),
+                    },
                 });
+            }
+            Some(EventKind::Exe) if bytes.len() >= size_of::<CwdEvent>() => {
+                let e: CwdEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+                self.paths.exe(&e);
             }
             Some(EventKind::Cwd) if bytes.len() >= size_of::<CwdEvent>() => {
                 let e: CwdEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
@@ -218,8 +244,16 @@ impl ShortTracker {
             }
             Some(EventKind::Exit) if bytes.len() >= size_of::<ExitEvent>() => {
                 let e: ExitEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+                if self.ended_before(&e) {
+                    return;
+                }
                 self.exit(&e, seen(e.header.tgid), now_boot, now_wall);
-                sec.push(SecEvent::Exit { ts: e.header.ts_ns, pid: e.header.tgid, code: e.exit_code });
+                sec.push(SecEvent::Exit {
+                    ts: e.header.ts_ns,
+                    pid: e.header.tgid,
+                    start_ns: e.start_ns,
+                    code: e.exit_code,
+                });
             }
             Some(EventKind::File) if bytes.len() >= size_of::<FileEvent>() => {
                 let e: FileEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
@@ -227,6 +261,7 @@ impl ShortTracker {
                 sec.push(SecEvent::File {
                     ts: e.header.ts_ns,
                     pid: e.header.tgid,
+                    ppid: e.ppid,
                     uid: e.uid,
                     comm: text(&e.comm),
                     op: e.op,
@@ -549,7 +584,7 @@ const NET_PROGRAMS: &[&str] = &[
 /// The programs that report file opens: one of them is attached.
 const FILE_OPEN: &[&str] = &["lsm_file_open", "file_open"];
 
-/// Programs that write into the `EVENTS` ring.
+/// Programs that write into the `EVENTS` and `SEC_EVENTS` rings.
 const EVENT_PROGRAMS: &[&str] = &[
     "sched_process_exec",
     "sched_process_exit",
@@ -575,27 +610,107 @@ pub fn cgroup2_root() -> Option<std::path::PathBuf> {
 #[cfg(keye_ebpf)]
 mod live {
     use std::collections::HashMap;
+    use std::os::fd::AsRawFd as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
 
-    use aya::maps::Array;
-    use aya::maps::{HashMap as BpfHashMap, MapData, RingBuf};
+    use aya::maps::{Array, HashMap as BpfHashMap, MapData, PerCpuArray, RingBuf};
     use aya::programs::{BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, FEntry, FExit, Lsm};
     use aya::{Ebpf, EbpfLoader};
     use keye_common::{
-        BIO_LAT_MAP, EVENTS_MAP, FILE_COUNTS_MAP, FLOWS_MAP, LatKey, NET_BYTES_MAP, NetBytes, SOCKS_MAP, SockStats,
-        TRACK_ON_MAP, TRACKED_MAP, WATCH_INODES_MAP, WATCH_MAP,
+        BIO_LAT_MAP, EVENTS_MAP, FILE_COUNTS_MAP, FLOWS_MAP, LOST_MAP, LatKey, NAMES_MAP, NET_BYTES_MAP, NetBytes,
+        SEC_EVENTS_MAP, SOCKS_MAP, SockStats, TRACK_ON_MAP, TRACKED_MAP, WATCH_INODES_MAP, WATCH_MAP, lost,
     };
 
+    use super::queue::{self, Queue};
     use super::{EVENT_PROGRAMS, FILE_OPEN, Kind, NET_PROGRAMS, PROGRAMS, chain, stand_ins, stands_in_for};
 
     pub(super) static OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/keye-ebpf.o"));
 
+    /// The most each queue holds between two samples. At ten seconds a
+    /// sample, that is over 6000 processes a second.
+    const EVENTS_MAX: usize = 32 << 20;
+    const SEC_EVENTS_MAX: usize = 16 << 20;
+    const FLOWS_MAX: usize = 16 << 20;
+    /// How long the reader lets records gather after a read.
+    const READ_EVERY: Duration = Duration::from_millis(50);
+    /// How long it waits for a record before it looks whether to stop.
+    const STOP_CHECK_MS: libc::c_int = 1000;
+
+    /// The ring buffers, and what was read from them and not yet used.
+    struct Rings {
+        events: Option<RingBuf<MapData>>,
+        sec: Option<RingBuf<MapData>>,
+        flows: Option<RingBuf<MapData>>,
+        read_events: Queue,
+        read_sec: Queue,
+        read_flows: Queue,
+    }
+
+    impl Rings {
+        /// Moves every record from the rings to the queues.
+        fn read(&mut self) {
+            // Bounded, so that a storm cannot keep it here.
+            const MOST: usize = 200_000;
+            // Exec and exit before the rest: see `queue::in_order`.
+            for (ring, to) in [(&mut self.events, &mut self.read_events), (&mut self.sec, &mut self.read_sec)] {
+                let Some(ring) = ring else { continue };
+                for _ in 0..MOST {
+                    let Some(record) = ring.next() else { break };
+                    let Some(h) = queue::header(&record) else { continue };
+                    let whole = if to.takes_long() { queue::completed(&record) } else { None };
+                    to.push(h.ts_ns, whole.as_deref().unwrap_or(&record));
+                }
+            }
+            if let Some(ring) = &mut self.flows {
+                for _ in 0..MOST {
+                    let Some(record) = ring.next() else { break };
+                    self.read_flows.push(0, &record);
+                }
+            }
+        }
+    }
+
+    /// Reads the rings as records come, until `stop`: a busy second fills
+    /// one long before the next sample.
+    fn reader(rings: &Mutex<Rings>, stop: &AtomicBool) {
+        let mut fds: Vec<libc::pollfd> = {
+            let r = locked(rings);
+            [&r.events, &r.sec, &r.flows]
+                .into_iter()
+                .flatten()
+                .map(|m| libc::pollfd { fd: m.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+                .collect()
+        };
+        while !stop.load(Ordering::Relaxed) {
+            // SAFETY: the array is ours, and the rings keep its descriptors
+            // open for as long as this thread has them.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, STOP_CHECK_MS) };
+            if n > 0 {
+                locked(rings).read();
+            }
+            if n != 0 {
+                std::thread::sleep(READ_EVERY);
+            }
+        }
+    }
+
+    fn locked(rings: &Mutex<Rings>) -> MutexGuard<'_, Rings> {
+        rings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub struct Live {
         // Owns the programs; dropping it detaches them.
         _ebpf: Ebpf,
-        events: Option<RingBuf<MapData>>,
+        rings: Arc<Mutex<Rings>>,
+        has_events: bool,
+        has_flows: bool,
+        /// Tells the reader's thread to end.
+        stop: Arc<AtomicBool>,
+        lost: Option<PerCpuArray<MapData, u64>>,
         net: Option<BpfHashMap<MapData, u32, NetBytes>>,
         socks: Option<BpfHashMap<MapData, u64, SockStats>>,
-        flows: Option<RingBuf<MapData>>,
         lat: Option<BpfHashMap<MapData, LatKey, u64>>,
         watch: Option<Array<MapData, u32>>,
         inodes: Option<BpfHashMap<MapData, u64, u8>>,
@@ -613,7 +728,9 @@ mod live {
 
     pub fn offsets() -> Result<Offsets, String> {
         let kbtf = crate::btf::Btf::load()?;
-        Ok(keye_common::offsets::ALL.iter().map(|&(g, s, m)| (g, s, m, kbtf.member_offset(s, m))).collect())
+        let members = keye_common::offsets::ALL.iter().map(|&(g, s, m)| (g, s, m, kbtf.member_offset(s, m)));
+        let args = keye_common::offsets::ARGS.iter().map(|&(g, f, p)| (g, f, p, kbtf.param_index(f, p)));
+        Ok(members.chain(args).collect())
     }
 
     pub fn load(offsets: &Offsets) -> Result<Live, String> {
@@ -625,6 +742,14 @@ mod live {
             loader.override_global(o.0, v, true);
         }
         let mut ebpf = loader.load(OBJ).map_err(|e| chain(&e))?;
+        // Before the first exec event: without them no name is trusted.
+        if let Some(mut names) = ebpf.map_mut(NAMES_MAP).and_then(|m| BpfHashMap::<_, [u8; 16], u8>::try_from(m).ok()) {
+            for n in crate::detect::rules::excusing_names() {
+                let mut comm = [0; keye_common::TASK_COMM_LEN];
+                comm[..n.len()].copy_from_slice(n.as_bytes());
+                let _ = names.insert(&comm, &1, 0);
+            }
+        }
         let (mut attached, mut failed, mut unused) = (Vec::new(), Vec::new(), Vec::new());
         let cgroup = super::cgroup2_root()
             .ok_or_else(|| "no cgroup v2 hierarchy is mounted".to_string())
@@ -651,11 +776,13 @@ mod live {
             }
         }
         let has = |names: &[&str]| names.iter().all(|n| attached.contains(n));
-        let events = if attached.iter().any(|n| EVENT_PROGRAMS.contains(n)) {
-            ebpf.take_map(EVENTS_MAP).and_then(|m| RingBuf::try_from(m).ok())
+        let mut ring = |name: &str| ebpf.take_map(name).and_then(|m| RingBuf::try_from(m).ok());
+        let (events, sec) = if attached.iter().any(|n| EVENT_PROGRAMS.contains(n)) {
+            (ring(EVENTS_MAP), ring(SEC_EVENTS_MAP))
         } else {
-            None
+            (None, None)
         };
+        let lost = ebpf.take_map(LOST_MAP).and_then(|m| PerCpuArray::try_from(m).ok());
         let net = if attached.iter().any(|n| NET_PROGRAMS.contains(n)) {
             ebpf.take_map(NET_BYTES_MAP).and_then(|m| BpfHashMap::try_from(m).ok())
         } else {
@@ -687,12 +814,24 @@ mod live {
         } else {
             (None, None, None, None)
         };
+        let (has_events, has_flows) = (events.is_some(), flows.is_some());
+        let rings = Rings {
+            events,
+            sec,
+            flows,
+            read_events: Queue::new(EVENTS_MAX),
+            read_sec: Queue::new(SEC_EVENTS_MAX),
+            read_flows: Queue::new(FLOWS_MAX),
+        };
         Ok(Live {
             _ebpf: ebpf,
-            events,
+            rings: Arc::new(Mutex::new(rings)),
+            has_events,
+            has_flows,
+            stop: Arc::new(AtomicBool::new(false)),
+            lost,
             net,
             socks,
-            flows,
             lat,
             watch,
             inodes,
@@ -748,9 +887,34 @@ mod live {
         Ok(())
     }
 
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     impl Live {
+        /// Starts the thread that reads the rings between the samples.
+        pub fn start_reader(&self) -> std::io::Result<()> {
+            let (rings, stop) = (self.rings.clone(), self.stop.clone());
+            std::thread::Builder::new().name("keye-events".into()).spawn(move || reader(&rings, &stop)).map(|_| ())
+        }
+
+        /// What was lost since the programs were loaded, in the rings and
+        /// in the queues after them.
+        pub fn lost(&self) -> crate::state::Lost {
+            let ring =
+                |i: u32| self.lost.as_ref().and_then(|m| m.get(&i, 0).ok()).map_or(0, |cpus| cpus.iter().sum::<u64>());
+            let r = locked(&self.rings);
+            crate::state::Lost {
+                process: ring(lost::EVENTS) + r.read_events.lost,
+                security: ring(lost::SEC_EVENTS) + r.read_sec.lost,
+                flows: ring(lost::FLOWS) + r.read_flows.lost,
+            }
+        }
+
         pub fn has_events(&self) -> bool {
-            self.events.is_some()
+            self.has_events
         }
 
         pub fn has_net(&self) -> bool {
@@ -761,16 +925,16 @@ mod live {
             self.lat.is_some()
         }
 
-        /// Hands every queued ring buffer record to `f`.
-        pub fn drain(&mut self, mut f: impl FnMut(&[u8])) {
-            let Some(rb) = self.events.as_mut() else { return };
-            // Bounded, so an exec storm cannot hold up the UI.
-            for _ in 0..200_000 {
-                match rb.next() {
-                    Some(item) => f(&item),
-                    None => break,
-                }
-            }
+        /// Hands `f` every event that happened until now, in order.
+        pub fn drain(&mut self, f: impl FnMut(&[u8])) {
+            let now = super::boot_ns();
+            let records = {
+                let mut r = locked(&self.rings);
+                r.read();
+                let Rings { read_events, read_sec, .. } = &mut *r;
+                queue::in_order(read_events, read_sec, now)
+            };
+            records.iter().for_each(f);
         }
 
         pub fn net_counters(&self) -> HashMap<u32, NetBytes> {
@@ -802,7 +966,7 @@ mod live {
         }
 
         pub fn has_flows(&self) -> bool {
-            self.flows.is_some()
+            self.has_flows
         }
 
         pub fn sock_counters(&self) -> Vec<(u64, SockStats)> {
@@ -878,14 +1042,13 @@ mod live {
         }
 
         /// Hands every queued flow sample to `f`.
-        pub fn drain_flows(&mut self, mut f: impl FnMut(&[u8])) {
-            let Some(rb) = self.flows.as_mut() else { return };
-            for _ in 0..20_000 {
-                match rb.next() {
-                    Some(item) => f(&item),
-                    None => break,
-                }
-            }
+        pub fn drain_flows(&mut self, f: impl FnMut(&[u8])) {
+            let records = {
+                let mut r = locked(&self.rings);
+                r.read();
+                queue::in_order(&mut r.read_flows, &mut Queue::default(), u64::MAX)
+            };
+            records.iter().for_each(f);
         }
     }
 }
@@ -950,7 +1113,11 @@ impl Bpf {
         match live::offsets().and_then(|o| live::load(&o)) {
             Err(e) => Self::off(&explain(&e)),
             Ok(l) => {
-                let notes = l.failed.iter().map(|(n, e)| format!("{n}: {}", explain(e))).collect();
+                let mut notes: Vec<String> = l.failed.iter().map(|(n, e)| format!("{n}: {}", explain(e))).collect();
+                // Without it the rings are still read, once a sample.
+                if let Err(e) = l.start_reader() {
+                    notes.push(format!("the thread that reads events between samples: {e}"));
+                }
                 let mut b = if l.attached.is_empty() {
                     Self::off("no eBPF program could be attached (run keye --check)")
                 } else {
@@ -983,10 +1150,7 @@ impl Bpf {
         let sec = &mut self.sec;
         live.drain(|bytes| short.handle(bytes, &seen, now_boot, now_wall, sec));
         short.fill(&mut snap.short, now_boot);
-        // Unread for long (detection off): keep the newest.
-        if sec.len() > 50_000 {
-            sec.drain(..sec.len() - 50_000);
-        }
+        snap.keye.lost = live.lost();
     }
 
     /// The events the detection engine has not seen yet.
@@ -1177,6 +1341,12 @@ pub fn check() -> (String, bool) {
             None => writeln!(out, "             {s}.{m}: not found, that field is left out"),
         };
     }
+    for (_, f, p) in keye_common::offsets::ARGS {
+        let _ = match b.param_index(f, p) {
+            Some(i) => writeln!(out, "             {f}({p}) = argument {}", i + 1),
+            None => writeln!(out, "             {f}({p}): not found, taken to be where Linux 7.3 has it"),
+        };
+    }
     let cgroup = cgroup2_root();
     let lsm = bpf_lsm_active();
     let found = |kind: Kind, target: &str| match kind {
@@ -1275,7 +1445,7 @@ fn check_load(out: &mut String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keye_common::{EventHeader, EventKind, TASK_COMM_LEN};
+    use keye_common::{EventHeader, EventKind, ExecEvent, TASK_COMM_LEN};
 
     /// Every name the tables use is a program, and a program comes before
     /// its stand-ins: the loader attaches them only if it did not attach.
@@ -1351,16 +1521,20 @@ mod tests {
     fn exec_ev(pid: u32, ts: u64, args: &[u8]) -> ExecEvent {
         let mut a = [0; ARGS_LEN];
         a[..args.len()].copy_from_slice(args);
-        ExecEvent {
+        let mut exe_name = [0; keye_common::EXE_NAME_LEN];
+        exe_name[..3].copy_from_slice(b"git");
+        let head = ExecHead {
             header: EventHeader { kind: EventKind::Exec as u32, tgid: pid, ts_ns: ts },
             ppid: 1,
             uid: 1000,
             comm: comm("git"),
             filename: [0; keye_common::FILENAME_LEN],
+            start_ns: ts - 1,
+            exe_uid: 0,
             args_len: args.len() as u32,
-            _pad: 0,
-            args: a,
-        }
+            exe_name,
+        };
+        ExecEvent { head, args: a }
     }
 
     fn exit_ev(pid: u32, ts: u64, start: u64, code: u32) -> ExitEvent {
@@ -1378,7 +1552,7 @@ mod tests {
     #[test]
     fn pairs_exec_and_exit() {
         let mut t = ShortTracker::default();
-        t.exec(&exec_ev(100, 50 * S, b"/usr/bin/git\0rev-parse\0HEAD\0"));
+        t.exec(&exec_ev(100, 50 * S, b"").head, b"/usr/bin/git\0rev-parse\0HEAD\0");
         t.exit(&exit_ev(100, 50 * S + 2_000_000, 50 * S - 1_000_000, 0), false, 51 * S, 1_000_000);
         // A fork-only child, seen by /proc, killed by a signal.
         t.exit(&exit_ev(101, 50 * S + 9_000_000, 50 * S, 9), true, 51 * S, 1_000_000);
@@ -1421,6 +1595,27 @@ mod tests {
         t.handle(bytes, &|_| false, 2 * S, 0, &mut sec);
         t.handle(&bytes[..10], &|_| false, 2 * S, 0, &mut sec);
         assert_eq!(t.execs[&7].cmd, "ls -l");
+        assert_eq!(sec.len(), 1, "the cut record is no event");
+        let SecEvent::Exec { argv, start_ns, program, .. } = &sec[0] else { panic!("{sec:?}") };
+        assert_eq!((argv.join(" ").as_str(), *start_ns), ("ls -l", S - 1));
+        assert_eq!(*program, Program { owner: Some(0), name: "git".into(), path: None });
+    }
+
+    /// The last two threads of a process can both report its end.
+    #[test]
+    fn a_process_ends_once() {
+        let mut t = ShortTracker::default();
+        let mut sec = Vec::new();
+        let mut end = |t: &mut ShortTracker, start: u64| {
+            let e = exit_ev(9, 50 * S, start, 0);
+            // SAFETY: plain data viewed as bytes.
+            let bytes = unsafe { std::slice::from_raw_parts((&raw const e).cast::<u8>(), size_of::<ExitEvent>()) };
+            t.handle(bytes, &|_| false, 51 * S, 0, &mut sec);
+        };
+        end(&mut t, 49 * S);
+        end(&mut t, 49 * S);
+        end(&mut t, 50 * S);
+        assert_eq!(sec.len(), 2, "the second is another process with that pid");
     }
 
     #[test]

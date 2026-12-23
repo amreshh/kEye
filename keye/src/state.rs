@@ -1283,6 +1283,27 @@ pub struct SelfInfo {
     pub cpu_pct: f32,
     pub rss: u64,
     pub refresh_ms: u64,
+    pub lost: Lost,
+}
+
+/// Events that kEye did not see, since it started: they came faster than
+/// they were read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    /// Processes starting and ending.
+    pub process: u64,
+    /// Files written, ptrace attaches and credential changes.
+    pub security: u64,
+    /// Samples of connections' first bytes, and DNS questions and answers.
+    pub flows: u64,
+}
+
+impl Lost {
+    /// Those that detection goes by. The samples are samples: a lost one
+    /// costs a protocol's name or a DNS row.
+    pub fn events(&self) -> u64 {
+        self.process + self.security
+    }
 }
 
 impl SelfInfo {

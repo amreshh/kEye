@@ -184,7 +184,9 @@ panels that sit side by side stack, and the focused one gets the room.
   their severity and what they run on, and those skipped, with why.
 
 kEye is observe-only: it never blocks, kills or changes anything on its
-own. Kill, stop and renice happen on a key press, after a confirmation.
+own. Kill, stop and renice happen on a key press, after a confirmation, and
+only to the process that was on screen: if its PID is another process's by
+then, nothing is sent.
 
 | Process detail | Security |
 |---|---|
@@ -287,7 +289,7 @@ sudo keye --daemon --record /var/lib/keye/night.keye
 connections, alerts, containers, agents and security panels. A desktop
 with 150 processes takes about 13 KB a sample in /proc-only mode, near
 50 MB an hour at the default 1 s, and more with eBPF's connections and DNS
-log; `-i 5` takes a fifth. Pausing kEye pauses the recording. kEye never
+log; `-i 5` takes a fifth. It goes on while the screen is paused. kEye never
 records over a file, and only its owner can read one: it holds command
 lines. Under sudo that is you, or root for a file in a folder you can't
 write to.
@@ -389,7 +391,7 @@ is old.
 | `C` | containers and sandboxes |
 | `A` | AI agents |
 | `D` | doctor: what kEye can see on this system, and how to see more |
-| `p` | pause updates |
+| `p` | pause the screen: kEye goes on watching, recording and raising alerts. The header counts the new ones and `!` lists them; opening one resumes |
 | `←` `→` | paused: move a cursor back and forth in time through every chart |
 | `R` | reload `keye.toml` |
 | `T` | theme picker: `↑↓` preview, `Enter` use it and save it in `keye.toml`, `Esc` cancel |
@@ -404,7 +406,7 @@ On the other screens (Esc goes back on each):
 | Screen | Keys |
 |---|---|
 | Process detail | `←→` tab · `Tab` panel · `t` threads · `c` follow a child · `p` pause · `k` kill · `r` renice |
-| Alerts | `↑↓` select · `Enter` the flagged process · `a` allowlist |
+| Alerts | `↑↓` select · `Enter` the flagged process · `a` allowlist · `p` pause |
 | Doctor | `f` the Falco rules, running and skipped (`↑↓ PgUp PgDn` scroll) |
 | Flagged process | `←→` tab · `s` stop · `k` kill · `K` kill its tree · `a` allowlist · `e` export a report · `!` all alerts |
 | Security | `Tab` panel · `/` filter · `c` filter by container · `a` allowlist · `b` reset the baseline · `e` export the view |
@@ -454,15 +456,23 @@ sudo ./target/release/keye --check
 ```
 
 `--check` loads and attaches every eBPF program and reports each one. Then
-it runs a self-test: it starts processes (one by a relative path, from a
-temp folder), sends data over loopback TCP and
-UDP, and writes 1 MiB to `/var/tmp`, in known amounts, and checks that the
-programs report exactly that. Without privileges it still checks the kernel
+it runs a self-test: it starts processes (from a temp folder by a relative
+path and through a link, with long arguments, and with a main thread that
+ends first), sends data over loopback TCP and UDP, writes 1 MiB to
+`/var/tmp`, and opens a file more often than the event buffer can hold, all
+in known amounts, and checks that the programs report exactly that. Without privileges it still checks the kernel
 side: BTF, the kernel struct offsets kEye needs, and whether the hooks it
 attaches to exist. CI runs it on every pull request, on the runner's kernel.
 
 When a program can't attach, kEye runs without it, and F1 lists the ones
 that failed.
+
+The kernel's events wait in buffers until kEye reads them, many times a
+second. If more come than fit, the rest are lost, and kEye says so: the
+header shows how many next to the probes, the doctor (`D`) which kind, and
+the metrics have `keye_events_lost_total`. File, ptrace and credential
+events have a buffer of their own, so that starting thousands of processes
+can't push them out.
 
 Some programs have stand-ins. A compiler can inline a kernel function
 into its callers, and a program attached to that function then sees
@@ -489,6 +499,31 @@ programs run in the kernel, in the processes they watch, so their time
 isn't in kEye's: `sudo sysctl kernel.bpf_stats_enabled=1`, then
 `sudo bpftool prog show`, shows it.
 
+## Forged names
+
+A process can call itself anything. So where a rule spares a program for
+what it is (a package manager writing to `/etc`, a debugger attaching), kEye
+goes by the file the kernel says it runs. That has to be root's, have that
+name, and be where packages put programs: `/usr` but not `/usr/local` or
+`/opt`, or the Nix, Guix and snap folders. A script's file is its
+interpreter's, so there the path it was started by has to do, for root's
+only. Your own debuggers (`~/go/bin/dlv`) are spared too, except on
+processes that hold secrets, like `ssh-agent`; there one in a container
+raises an alert as well. Without root, kEye can't look into root's processes
+that started before it, and has only their word. And whoever is root can
+replace the real programs: this is about names, not about their files.
+
+A program in `/tmp` is one wherever the link to it is, as the kernel says
+where its file is. For a script the kernel only knows the interpreter, so
+kEye follows the link itself when it reads the event, among the files the
+process sees. One that is gone by then is missed, and so is one that goes
+through `/proc` or `/dev/fd`, which mean something else to each process. kEye
+waits only briefly for a disk or a network here, so it also misses one on a
+mount that doesn't answer. Whether a running program was deleted, it learns
+once the mount does. Four lookups that hang keep it from starting others
+until one is answered, so for that long it can miss links and deleted
+programs elsewhere, too.
+
 ## Forged log lines
 
 Any local user can log under any program's name, `sshd` included. kEye
@@ -514,7 +549,8 @@ What it can't check:
   from /proc's per-thread statistics, read only in hot seconds. An eBPF
   `sched_switch` probe would be exact, but runs on every context switch.
 - **Publishing the AUR packages**: the PKGBUILDs are in
-  [`packaging/aur`](packaging/aur), not yet on the AUR.
+  [`packaging/aur`](packaging/aur), and each release has `keye`'s with its
+  version filled in, but they aren't on the AUR yet.
 
 ## License
 

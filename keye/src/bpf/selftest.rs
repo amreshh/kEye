@@ -4,10 +4,13 @@
 //! decoding on the running kernel, which loading alone does not.
 //!
 //! It starts `sh` and `sleep`, runs a copy of `true` in a temp folder by a
-//! relative path, moves data over loopback TCP and UDP, sends
+//! relative path and through a link, `systemctl --version`, and `true` with
+//! long arguments, forks
+//! a process whose main thread ends first, moves data over loopback TCP and UDP, sends
 //! one DNS question to a loopback address where nothing answers, and
 //! writes, syncs and deletes a 1 MiB file in /var/tmp. For the detection
-//! hooks it writes in a temp folder it watches, attaches to its own
+//! hooks it writes in a temp folder it watches, also faster than anything
+//! reads the events, attaches to its own
 //! `sleep` with ptrace, and runs `true` as nobody with root kept as the
 //! saved user, switching back to it before the exec.
 
@@ -17,13 +20,13 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use keye_common::{EventHeader, EventKind, ExecEvent, NetBytes};
+use keye_common::{ARGS_LEN, ARGS_LONG_LEN, EventKind, NetBytes};
 
 use super::live::Live;
-use super::{LatencyWindow, ShortTracker, boot_ns, disk_names};
+use super::{LatencyWindow, ShortTracker, boot_ns, disk_names, queue};
 use crate::detect::SecEvent;
 use crate::flows::FlowTracker;
 use crate::fmt;
@@ -62,6 +65,9 @@ pub fn run(live: &mut Live, out: &mut String) -> bool {
     let mut r = Report { out, ok: true };
     processes(live, &mut r);
     relative(live, &mut r);
+    trusted(live, &mut r);
+    long_args(live, &mut r);
+    last_thread(live, &mut r);
     tcp(live, &mut r);
     udp(live, &mut r, false);
     udp(live, &mut r, true);
@@ -69,6 +75,7 @@ pub fn run(live: &mut Live, out: &mut String) -> bool {
     dns(live, &mut r);
     block(live, &mut r);
     files(live, &mut r);
+    overflow(live, &mut r);
     ptrace(live, &mut r);
     creds(live, &mut r);
     r.ok
@@ -164,16 +171,21 @@ fn relative(live: &mut Live, r: &mut Report) {
     let _ = std::fs::remove_dir_all(&top);
     let made = std::fs::create_dir_all(top.join("a/b"))
         .and_then(|()| std::fs::copy("/bin/true", top.join("a/b/run")))
+        .and_then(|_| std::os::unix::fs::symlink("run", top.join("a/b/link")))
         .and_then(|_| top.join("a/b").canonicalize());
     let dir = match made {
         Ok(d) => d,
         Err(e) => return r.line(None, "relative", format!("could not copy true to {}: {e}", top.display())),
     };
     live.drain(|_| {});
-    let child = Command::new("./run").current_dir(&dir).spawn().and_then(|mut c| {
-        let pid = c.id();
-        c.wait().map(|_| pid)
-    });
+    let start = |cmd: &mut Command| {
+        cmd.spawn().and_then(|mut c| {
+            let pid = c.id();
+            c.wait().map(|_| pid)
+        })
+    };
+    let child = start(Command::new("./run").current_dir(&dir));
+    let linked = start(&mut Command::new(dir.join("link")));
     let events = sec_events(live);
     let _ = std::fs::remove_dir_all(&top);
     let pid = match child {
@@ -182,8 +194,8 @@ fn relative(live: &mut Live, r: &mut Report) {
         Err(e) => return r.line(None, "relative", format!("could not run {}/run: {e}", dir.display())),
     };
     let want = dir.join("run").display().to_string();
-    let seen = events.into_iter().find_map(|e| match e {
-        SecEvent::Exec { pid: p, file, .. } if p == pid => Some(file),
+    let seen = events.iter().find_map(|e| match e {
+        SecEvent::Exec { pid: p, file, .. } if *p == pid => Some(file.clone()),
         _ => None,
     });
     match seen {
@@ -191,6 +203,182 @@ fn relative(live: &mut Live, r: &mut Report) {
         Some(f) => r.line(Some(false), "relative", format!("./run seen as {f}, expected {want}")),
         None => r.line(Some(false), "relative", format!("no exec event for {want}")),
     }
+    // The program behind the link, its owner, and where it is: a folder
+    // above it is one that anyone can write in.
+    use std::os::unix::fs::MetadataExt as _;
+    let shared = dir.ancestors().skip(1).any(|d| std::fs::metadata(d).is_ok_and(|m| m.mode() & 0o002 != 0));
+    let Ok(pid) = linked else { return r.line(None, "link", "could not run the link") };
+    let program = events.into_iter().find_map(|e| match e {
+        SecEvent::Exec { pid: p, program, .. } if p == pid => Some(program),
+        _ => None,
+    });
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    match program {
+        None => r.line(Some(false), "link", format!("no exec event for {}/link", dir.display())),
+        Some(p) => {
+            let good = p.owner == Some(uid) && p.name == "run" && p.path == shared.then(|| want.clone());
+            let at = p.path.as_deref().unwrap_or("not in a shared folder");
+            let owner = p.owner.map_or("unknown".into(), |u| u.to_string());
+            r.line(Some(good), "link", format!("link seen to run {} of uid {owner}: {at}", p.name));
+        }
+    }
+}
+
+/// A program of the system's whose name excuses something: the kernel says
+/// where it is, and of others it doesn't.
+fn trusted(live: &mut Live, r: &mut Report) {
+    if !live.has("sched_process_exec") {
+        return r.line(None, "names", "sched_process_exec is not attached");
+    }
+    let known = ["/usr/bin/systemctl", "/usr/bin/udevadm", "/usr/bin/passwd"];
+    let Some(file) = known.iter().find_map(|f| std::fs::canonicalize(f).ok()) else {
+        return r.line(None, "names", "no program with a trusted name to run");
+    };
+    live.drain(|_| {});
+    let run = |cmd: &mut Command| {
+        cmd.arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).spawn().and_then(|mut c| {
+            let pid = c.id();
+            c.wait().map(|_| pid)
+        })
+    };
+    let (Ok(pid), Ok(other)) = (run(&mut Command::new(&file)), run(&mut Command::new("/bin/true"))) else {
+        return r.line(None, "names", format!("could not run {}", file.display()));
+    };
+    let events = sec_events(live);
+    let program = |pid: u32| {
+        events.iter().find_map(|e| match e {
+            SecEvent::Exec { pid: p, program, .. } if *p == pid => Some(program.clone()),
+            _ => None,
+        })
+    };
+    let want = file.display().to_string();
+    match (program(pid), program(other)) {
+        (Some(p), Some(o)) => {
+            let good = p.owner == Some(0) && p.path.as_ref() == Some(&want) && o.path.is_none();
+            let path = p.path.as_deref().unwrap_or("no path");
+            r.line(Some(good), "names", format!("{want} seen as {path}, and no path for /bin/true"));
+        }
+        _ => r.line(Some(false), "names", format!("no exec event for {want} or /bin/true")),
+    }
+}
+
+/// Arguments longer than the short record, and longer than the long one.
+/// `true` is gone when the event is read, so all of it is the kernel's.
+fn long_args(live: &mut Live, r: &mut Report) {
+    if !live.has("sched_process_exec") {
+        return r.line(None, "arguments", "sched_process_exec is not attached");
+    }
+    let mut seen = Vec::new();
+    for len in [3000usize, 40_000] {
+        live.drain(|_| {});
+        let arg = "x".repeat(len);
+        let child = Command::new("/bin/true").arg(&arg).spawn().and_then(|mut c| {
+            let pid = c.id();
+            c.wait().map(|_| pid)
+        });
+        let pid = match child {
+            Ok(p) => p,
+            Err(e) => return r.line(None, "arguments", format!("could not run true: {e}")),
+        };
+        let mut got = 0;
+        live.drain(|bytes| {
+            if queue::header(bytes)
+                .is_some_and(|h| h.tgid == pid && EventKind::from_u32(h.kind) == Some(EventKind::Exec))
+                && let Some((_, args)) = queue::exec(bytes)
+            {
+                got = args.len();
+            }
+        });
+        let all = "/bin/true".len() + 1 + len + 1;
+        seen.push((got, all, got == all.min(ARGS_LONG_LEN)));
+    }
+    let detail = seen.iter().map(|(got, all, _)| format!("{got} of {all} B")).collect::<Vec<_>>().join(", ");
+    let good = seen.iter().all(|s| s.2);
+    r.line(
+        Some(good),
+        "arguments",
+        format!("{detail} read from the kernel, which sends {ARGS_LONG_LEN} at most ({ARGS_LEN} in the short record)"),
+    );
+}
+
+/// A process whose main thread ends first: it lives until its last thread
+/// does, and that one's status is the process's.
+fn last_thread(live: &mut Live, r: &mut Report) {
+    const CODE: libc::c_int = 9;
+    if !live.has("sched_process_exit") {
+        return r.line(None, "threads", "sched_process_exit is not attached");
+    }
+    live.drain(|_| {});
+    // SAFETY: the child only starts a thread, sleeps and exits, by system
+    // calls; glibc keeps its allocator usable after a fork.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let other = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: ends the process at once.
+            unsafe { libc::_exit(CODE) }
+        });
+        // SAFETY: ends this thread alone, or the process without the other.
+        unsafe {
+            if other.is_err() {
+                libc::_exit(1);
+            }
+            libc::syscall(libc::SYS_exit, 0);
+        }
+        unreachable!("this thread has ended");
+    }
+    let mut status = 0;
+    // SAFETY: waits for the child just forked.
+    if pid < 0 || unsafe { libc::waitpid(pid, &mut status, 0) } != pid || status != CODE << 8 {
+        return r.line(None, "threads", "could not run a process with two threads");
+    }
+    let ends: Vec<u32> = sec_events(live)
+        .into_iter()
+        .filter_map(|e| match e {
+            SecEvent::Exit { pid: p, code, .. } if p == pid as u32 => Some(code),
+            _ => None,
+        })
+        .collect();
+    let shown = ends.iter().map(|&c| ExitStatus::from_raw(c).to_string()).collect::<Vec<_>>().join(", ");
+    let detail = format!("process {pid}, whose main thread ended first: ended {} time(s), {shown}", ends.len());
+    r.line(Some(ends == [status as u32]), "threads", detail);
+}
+
+/// More events than the ring holds, with nothing reading them: what was not
+/// received has to be counted as lost.
+fn overflow(live: &mut Live, r: &mut Report) {
+    use keye_common::watch;
+    use std::os::unix::fs::MetadataExt as _;
+    // A ring holds about 4500 of them.
+    const OPENS: u64 = 6000;
+    const NAME: &str = "again";
+    if live.file_open().is_none() {
+        return r.line(None, "overflow", "no file_open program is attached");
+    }
+    let dir = std::env::temp_dir().join(format!("keye-check-lost-{}", me()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join(NAME);
+    let made =
+        std::fs::create_dir(&dir).and_then(|()| std::fs::write(&file, b"x")).and_then(|()| std::fs::metadata(&dir));
+    let ino = match made {
+        Ok(m) => m.ino(),
+        Err(e) => return r.line(None, "overflow", format!("could not write in {}: {e}", dir.display())),
+    };
+    live.set_inodes(&HashMap::from([(ino, watch::PERSIST)]));
+    live.drain(|_| {});
+    let before = live.lost().security;
+    let opened = (0..OPENS).filter(|_| std::fs::OpenOptions::new().write(true).open(&file).is_ok()).count() as u64;
+    let lost = live.lost().security - before;
+    let got = sec_events(live)
+        .iter()
+        .filter(|e| matches!(e, SecEvent::File { pid, names, .. } if *pid == me() && names.first().is_some_and(|n| n == NAME)))
+        .count() as u64;
+    live.set_inodes(&HashMap::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    // Something else on the machine can lose an event in this moment too.
+    let good = lost > 0 && got > 0 && got <= opened && (opened..opened + 50).contains(&(got + lost));
+    r.line(Some(good), "overflow", format!("{opened} writes at once: {got} received and {lost} counted as lost"));
 }
 
 /// Attaching to our own child, which ptrace_scope 1 allows.
@@ -333,13 +521,11 @@ fn processes(live: &mut Live, r: &mut Report) {
     let mut exec_of_sh = None;
     let (now_boot, now_wall) = (boot_ns(), fmt::now_epoch());
     live.drain(|bytes| {
-        if bytes.len() >= size_of::<ExecEvent>() {
-            // SAFETY: length checked; plain integers and byte arrays.
-            let h: EventHeader = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
-            if EventKind::from_u32(h.kind) == Some(EventKind::Exec) && h.tgid == sh_pid {
-                let e: ExecEvent = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
-                exec_of_sh = Some((e.ppid, e.uid));
-            }
+        if queue::header(bytes)
+            .is_some_and(|h| EventKind::from_u32(h.kind) == Some(EventKind::Exec) && h.tgid == sh_pid)
+            && let Some((e, _)) = queue::exec(bytes)
+        {
+            exec_of_sh = Some((e.ppid, e.uid));
         }
         short.handle(bytes, &|_| false, now_boot, now_wall, &mut Vec::new());
     });

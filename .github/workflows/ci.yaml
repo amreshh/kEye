@@ -710,6 +710,19 @@ jobs:
           .github/scripts/release-notes.sh "$PREVIOUS" "$GITHUB_SHA" "$VERSION" > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
 
+      # The AUR package's files with this version in them, so that there is
+      # always a PKGBUILD for the latest release. Not for pre-releases: their
+      # versions are not ones pacman takes.
+      - name: AUR package files
+        env:
+          NEXT: ${{ needs.plan.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; else version=$NEXT; fi
+          if [[ "$version" == *-* ]]; then exit 0; fi
+          packaging/aur/set-version.sh "$version"
+          mkdir "$RUNNER_TEMP/aur"
+          tar -C packaging/aur -czf "$RUNNER_TEMP/aur/keye-$version-aur.tar.gz" keye
+
       # Tags created with GITHUB_TOKEN don't trigger workflows, so this won't
       # build again. For a pushed tag that already has a release (made on the
       # website), the files are added to it.
@@ -722,6 +735,9 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=$NEXT; fi
           files=("$RUNNER_TEMP"/dist/*.tar.gz "$RUNNER_TEMP"/dist/*.tar.gz.sha256)
           name=$(basename "${files[0]}" .tar.gz)
+          for f in "$RUNNER_TEMP"/aur/*.tar.gz; do
+            if [ -e "$f" ]; then files+=("$f"); fi
+          done
           # How to install it, before the notes.
           {
             echo "## Install"

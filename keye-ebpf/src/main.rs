@@ -1,7 +1,8 @@
 //! kEye's eBPF programs.
 //!
 //! - exec and exit of processes, sent through the `EVENTS` ring buffer, and
-//!   the folder an exec by a relative path happened in;
+//!   the folder an exec by a relative path happened in, or the program's own
+//!   when anyone can write there;
 //! - TCP and UDP bytes per process, counted in `NET_BYTES`, and per socket,
 //!   with the socket's owner, in `SOCKS`: from the socket layer's
 //!   tracepoints, or where a kernel has none, from `tcp_sendmsg` and the
@@ -10,7 +11,11 @@
 //!   question and answer, sampled by two cgroup-skb programs into `FLOWS`;
 //! - block request latency per disk, counted in `BIO_LAT`;
 //! - writes to persistence files (cron, systemd units, shell profiles,
-//!   ...), `ptrace` attaches and privilege gains, sent through `EVENTS`.
+//!   ...), `ptrace` attaches and privilege gains, sent through a ring of
+//!   their own, `SEC_EVENTS`.
+//!
+//! What finds its ring full is counted in `LOST`, so that userspace can say
+//! that it did not see everything.
 //!
 //! Kernel struct offsets are not compiled in: userspace reads them from the
 //! running kernel's BTF and writes them into the `OFF_*` globals before
@@ -19,13 +24,14 @@
 
 #![no_std]
 #![no_main]
-// BPF inline asm for the atomic add below; the build already needs
+// BPF inline asm for the atomic add and `inode_symlink` below; the build already needs
 // RUSTC_BOOTSTRAP for build-std.
 #![feature(asm_experimental_arch)]
 // aya's program macros wrap each program in a public extern fn that takes
 // the kernel's raw context pointer, which this lint flags.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use core::arch::asm;
 use core::ffi::c_void;
 
 use aya_ebpf::EbpfContext;
@@ -38,18 +44,26 @@ use aya_ebpf::helpers::{
     bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
 };
 use aya_ebpf::macros::{btf_tracepoint, cgroup_skb, fentry, fexit, lsm, map};
+use aya_ebpf::maps::ring_buf::RingBufEntry;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{BtfTracePointContext, FEntryContext, FExitContext, LsmContext, SkBuffContext};
 use keye_common::{
-    ARGS_LEN, CWD_DEPTH, CredEvent, CwdEvent, EVENTS_RING_BYTES, EventHeader, EventKind, ExecEvent, ExitEvent,
-    FILE_DEPTH, FLOWS_RING_BYTES, FileEvent, FlowHeader, FlowSample, LAT_MAX_ENTRIES, LAT_SLOTS, LatKey,
-    NET_MAX_ENTRIES, NetBytes, PROC_DEV, PtraceEvent, SAMPLE_LEN, SAMPLED_MAX_ENTRIES, SAMPLES_PER_DIR,
-    SOCKS_MAX_ENTRIES, SockStats, TASK_COMM_LEN, TRACKED_MAX, WATCH_INODES_MAX, dir, file_op, net, offsets, tracked,
-    watch,
+    ARGS_LEN, ARGS_LONG_LEN, CWD_DEPTH, CredEvent, CwdEvent, EVENTS_RING_BYTES, EventHeader, EventKind, ExecRecord,
+    ExitEvent, FILE_DEPTH, FLOWS_RING_BYTES, FileEvent, FlowHeader, FlowSample, LAT_MAX_ENTRIES, LAT_SLOTS, LatKey,
+    NAMES_MAX, NET_MAX_ENTRIES, NetBytes, PROC_DEV, PtraceEvent, SAMPLE_LEN, SAMPLED_MAX_ENTRIES, SAMPLES_PER_DIR,
+    SEC_EVENTS_RING_BYTES, SOCKS_MAX_ENTRIES, SockStats, TASK_COMM_LEN, TRACKED_MAX, WATCH_INODES_MAX, dir, file_op,
+    lost, net, offsets, tracked, watch,
 };
 
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(EVENTS_RING_BYTES, 0);
+
+#[map]
+static SEC_EVENTS: RingBuf = RingBuf::with_byte_size(SEC_EVENTS_RING_BYTES, 0);
+
+/// Events that found their ring full, by [`lost`] index.
+#[map]
+static LOST: PerCpuArray<u64> = PerCpuArray::with_max_entries(lost::COUNT, 0);
 
 #[map]
 static NET_BYTES: HashMap<u32, NetBytes> = HashMap::with_max_entries(NET_MAX_ENTRIES, 0);
@@ -87,6 +101,10 @@ static WATCH: Array<u32> = Array::with_max_entries(1, 0);
 #[map]
 static WATCH_INODES: HashMap<u64, u8> = HashMap::with_max_entries(WATCH_INODES_MAX, 0);
 
+/// The names that excuse something: where such a program is, is sent.
+#[map]
+static NAMES: HashMap<[u8; TASK_COMM_LEN], u8> = HashMap::with_max_entries(NAMES_MAX, 0);
+
 /// Processes whose writes, and reads of secrets, are all reported.
 #[map]
 static TRACKED: HashMap<u32, u8> = HashMap::with_max_entries(TRACKED_MAX, 0);
@@ -112,13 +130,20 @@ macro_rules! offset_globals {
     };
 }
 
-// The names must match keye_common::offsets::ALL.
+// The names must match keye_common::offsets::ALL and ARGS.
 offset_globals!(
+    ARG_SYMLINK_DENTRY,
     OFF_TASK_TGID,
     OFF_TASK_REAL_PARENT,
     OFF_TASK_EXIT_CODE,
     OFF_TASK_START_BOOTTIME,
+    OFF_TASK_COMM,
+    OFF_TASK_LEADER,
+    OFF_TASK_SIGNAL,
+    OFF_SIGNAL_LIVE,
+    OFF_SIGNAL_FLAGS,
     OFF_TASK_MM,
+    OFF_MM_EXE_FILE,
     OFF_MM_ARG_START,
     OFF_MM_ARG_END,
     OFF_BPRM_FILENAME,
@@ -138,6 +163,7 @@ offset_globals!(
     OFF_DENTRY_INODE,
     OFF_INODE_INO,
     OFF_INODE_MODE,
+    OFF_INODE_UID,
     OFF_TASK_REAL_CRED,
     OFF_CRED_UID,
     OFF_CRED_SUID,
@@ -162,6 +188,35 @@ unsafe fn atomic_add(cell: *mut u64, v: u64) {
             options(nostack, preserves_flags),
         );
     }
+}
+
+/// Counts an event that found its ring full.
+#[cold]
+#[inline(always)]
+fn count_lost(ring: u32) {
+    if let Some(n) = LOST.get_ptr_mut(ring) {
+        unsafe { atomic_add(n, 1) }
+    }
+}
+
+/// Room for a `T` in `EVENTS`, or one more lost.
+#[inline(always)]
+fn event_slot<T: 'static>() -> Option<RingBufEntry<T>> {
+    let slot = EVENTS.reserve::<T>(0);
+    if slot.is_none() {
+        count_lost(lost::EVENTS);
+    }
+    slot
+}
+
+/// Room for a `T` in `SEC_EVENTS`, or one more lost.
+#[inline(always)]
+fn sec_slot<T: 'static>() -> Option<RingBufEntry<T>> {
+    let slot = SEC_EVENTS.reserve::<T>(0);
+    if slot.is_none() {
+        count_lost(lost::SEC_EVENTS);
+    }
+    slot
 }
 
 /// Reads a global that userspace set before loading. The volatile read
@@ -207,18 +262,16 @@ static NET_ZERO: NetBytes = NetBytes { tcp_tx: 0, tcp_rx: 0, udp_tx: 0, udp_rx: 
 
 // ── exec / exit ─────────────────────────────────────────────────────────
 
-/// Sends a `CwdEvent` for the folder `task` is in.
+/// Sends the names from `dentry` up to the root of its filesystem, as a
+/// `CwdEvent` of this kind.
 #[inline(always)]
-unsafe fn send_cwd(task: *const u8) {
+unsafe fn send_path(kind: EventKind, dentry: *const u8) {
     unsafe {
-        let Some(fs) = read_at::<*const u8>(task, off(&OFF_TASK_FS)) else { return };
-        let Some(dentry) = read_at::<*const u8>(fs, off(&OFF_FS_PWD_DENTRY)) else { return };
         let Some(sb) = read_at::<*const u8>(dentry, off(&OFF_DENTRY_SB)) else { return };
         let Some(dev) = read_at::<u32>(sb, off(&OFF_SB_DEV)) else { return };
-        let Some(mut entry) = EVENTS.reserve::<CwdEvent>(0) else { return };
+        let Some(mut entry) = event_slot::<CwdEvent>() else { return };
         let ev = entry.as_mut_ptr();
-        (*ev).header =
-            EventHeader { kind: EventKind::Cwd as u32, tgid: current_tgid(), ts_ns: bpf_ktime_get_boot_ns() };
+        (*ev).header = EventHeader { kind: kind as u32, tgid: current_tgid(), ts_ns: bpf_ktime_get_boot_ns() };
         (*ev).dev = dev;
         (*ev)._pad = 0;
         let mut d = dentry;
@@ -248,81 +301,200 @@ unsafe fn send_cwd(task: *const u8) {
     }
 }
 
+/// The folder `task` is in.
+#[inline(always)]
+unsafe fn cwd_dentry(task: *const u8) -> Option<*const u8> {
+    unsafe {
+        let fs = read_at::<*const u8>(task, off(&OFF_TASK_FS))?;
+        read_at::<*const u8>(fs, off(&OFF_FS_PWD_DENTRY))
+    }
+}
+
+/// Set in a folder's mode when anyone may write in it: /tmp, /var/tmp,
+/// /dev/shm.
+const S_IWOTH: u16 = 0o002;
+
+/// Whether a folder above `dentry`, on its filesystem, is one that anyone
+/// may write in.
+#[inline(always)]
+unsafe fn under_shared_folder(dentry: *const u8) -> bool {
+    unsafe {
+        let mut d = dentry;
+        for _ in 0..CWD_DEPTH {
+            let p = dentry_parent(d);
+            if p.is_null() || p == d {
+                return false;
+            }
+            let Some(inode) = read_at::<*const u8>(p, off(&OFF_DENTRY_INODE)) else { return false };
+            let Some(mode) = read_at::<u16>(inode, off(&OFF_INODE_MODE)) else { return false };
+            if mode & S_IWOTH != 0 {
+                return true;
+            }
+            d = p;
+        }
+        false
+    }
+}
+
+/// Whether the current process goes by a name in `NAMES` and root owns the
+/// program: its place then says whether it is the system's. An exec has set
+/// the name to the last part of the path it was given.
+#[inline(always)]
+unsafe fn has_trusted_name(exe: *const u8) -> bool {
+    unsafe {
+        let Some(inode) = read_at::<*const u8>(exe, off(&OFF_DENTRY_INODE)) else { return false };
+        if read_at::<u32>(inode, off(&OFF_INODE_UID)) != Some(0) {
+            return false;
+        }
+        // Not zeroed first, which would emit a memset: the helper writes all
+        // of it, NULs after the name.
+        let mut comm = core::mem::MaybeUninit::<[u8; TASK_COMM_LEN]>::uninit();
+        current_comm(comm.as_mut_ptr());
+        NAMES.get(comm.assume_init_ref()).is_some()
+    }
+}
+
+/// Sends the exec event of the current process, with room for `N` bytes of
+/// its arguments, which are the `args_len` bytes at `args`. False: the ring
+/// is full.
+#[inline(always)]
+unsafe fn send_exec<const N: usize>(
+    task: *const u8,
+    bprm: *const u8,
+    exe: *const u8,
+    ppid: u32,
+    args: u64,
+    args_len: u64,
+) -> bool {
+    unsafe {
+        let Some(mut entry) = EVENTS.reserve::<ExecRecord<N>>(0) else { return false };
+        let ev = entry.as_mut_ptr();
+        let head = &raw mut (*ev).head;
+        (*head).header =
+            EventHeader { kind: EventKind::Exec as u32, tgid: current_tgid(), ts_ns: bpf_ktime_get_boot_ns() };
+        (*head).uid = bpf_get_current_uid_gid() as u32;
+        (*head).ppid = ppid;
+        current_comm(&raw mut (*head).comm);
+        (*head).filename[0] = 0;
+        if let Some(name) = read_at::<*const u8>(bprm, off(&OFF_BPRM_FILENAME)) {
+            let _ = bpf_probe_read_kernel_str_bytes(name, &mut (*head).filename);
+        }
+        (*head).start_ns = read_at::<u64>(task, off(&OFF_TASK_START_BOOTTIME)).unwrap_or(0);
+        (*head).exe_uid = u32::MAX;
+        (*head).exe_name[0] = 0;
+        if !exe.is_null() {
+            if let Some(inode) = read_at::<*const u8>(exe, off(&OFF_DENTRY_INODE)) {
+                (*head).exe_uid = read_at::<u32>(inode, off(&OFF_INODE_UID)).unwrap_or(u32::MAX);
+            }
+            if let Some(name) = read_at::<*const u8>(exe, off(&OFF_DENTRY_NAME)) {
+                let _ = bpf_probe_read_kernel_str_bytes(name, &mut (*head).exe_name);
+            }
+        }
+        (*head).args_len = 0;
+        if args_len > 0 {
+            let mut len = args_len;
+            if len > N as u64 {
+                len = N as u64;
+            }
+            if bpf_probe_read_user((*ev).args.as_mut_ptr().cast(), len as u32, args as *const _) == 0 {
+                (*head).args_len = len as u32;
+            }
+        }
+        entry.submit(0);
+        true
+    }
+}
+
 /// `sched_process_exec(struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)`
 #[btf_tracepoint(function = "sched_process_exec")]
 pub fn sched_process_exec(ctx: BtfTracePointContext) -> i32 {
     let task: *const u8 = ctx.arg(0);
     let bprm: *const u8 = ctx.arg(2);
-    // First, so that userspace has the folder when it reads the exec.
     unsafe {
-        if let Some(name) = read_at::<*const u8>(bprm, off(&OFF_BPRM_FILENAME))
-            && let Some(first) = read_at::<u8>(name, 0)
-            && first != b'/'
-        {
-            send_cwd(task);
-        }
-    }
-    let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else { return 0 };
-    let ev = entry.as_mut_ptr();
-    unsafe {
-        let pid_tgid = bpf_get_current_pid_tgid();
-        (*ev).header =
-            EventHeader { kind: EventKind::Exec as u32, tgid: (pid_tgid >> 32) as u32, ts_ns: bpf_ktime_get_boot_ns() };
-        (*ev).uid = bpf_get_current_uid_gid() as u32;
         let ppid = parent_tgid(task);
-        (*ev).ppid = ppid;
-        // What a tracked process starts is tracked from its first open.
-        let tgid = (pid_tgid >> 32) as u32;
+        // What a tracked process starts is tracked from its first open,
+        // whether or not the ring has room for the event.
+        let tgid = current_tgid();
         if tracked_kind(ppid) != 0 && tracked_kind(tgid) == 0 {
             let _ = TRACKED.insert(&tgid, &tracked::CHILD, 0);
         }
-        current_comm(&raw mut (*ev).comm);
-        (*ev).filename[0] = 0;
-        if let Some(name) = read_at::<*const u8>(bprm, off(&OFF_BPRM_FILENAME)) {
-            let _ = bpf_probe_read_kernel_str_bytes(name, &mut (*ev).filename);
+        let mm = read_at::<*const u8>(task, off(&OFF_TASK_MM)).unwrap_or(core::ptr::null());
+        // The file that runs, whatever path or link led to it.
+        let exe = read_at::<*const u8>(mm, off(&OFF_MM_EXE_FILE))
+            .and_then(|f| read_at::<*const u8>(f, off(&OFF_FILE_DENTRY)))
+            .unwrap_or(core::ptr::null());
+        // The paths first, so that userspace has them when it reads the exec.
+        if !exe.is_null() && (under_shared_folder(exe) || has_trusted_name(exe)) {
+            send_path(EventKind::Exe, exe);
+        }
+        if let Some(name) = read_at::<*const u8>(bprm, off(&OFF_BPRM_FILENAME))
+            && let Some(first) = read_at::<u8>(name, 0)
+            && first != b'/'
+            && let Some(cwd) = cwd_dentry(task)
+        {
+            send_path(EventKind::Cwd, cwd);
         }
         // argv sits between mm->arg_start and mm->arg_end of the new image.
-        (*ev).args_len = 0;
-        (*ev)._pad = 0;
-        if let Some(mm) = read_at::<*const u8>(task, off(&OFF_TASK_MM)) {
-            let start = read_at::<u64>(mm, off(&OFF_MM_ARG_START)).unwrap_or(0);
-            let end = read_at::<u64>(mm, off(&OFF_MM_ARG_END)).unwrap_or(0);
-            if end > start {
-                let mut len = end - start;
-                if len > ARGS_LEN as u64 {
-                    len = ARGS_LEN as u64;
-                }
-                let dst = (*ev).args.as_mut_ptr().cast();
-                if bpf_probe_read_user(dst, len as u32, start as *const _) == 0 {
-                    (*ev).args_len = len as u32;
-                }
-            }
+        let args = read_at::<u64>(mm, off(&OFF_MM_ARG_START)).unwrap_or(0);
+        let end = read_at::<u64>(mm, off(&OFF_MM_ARG_END)).unwrap_or(0);
+        let len = end.saturating_sub(args);
+        // The longer record where it is needed and there is room for it.
+        if len > ARGS_LEN as u64 && send_exec::<ARGS_LONG_LEN>(task, bprm, exe, ppid, args, len) {
+            return 0;
+        }
+        if !send_exec::<ARGS_LEN>(task, bprm, exe, ppid, args, len) {
+            count_lost(lost::EVENTS);
         }
     }
-    entry.submit(0);
     0
 }
 
+/// In `signal_struct.flags` once the process as a whole is ending.
+const SIGNAL_GROUP_EXIT: u32 = 0x4;
+
 /// `sched_process_exit(struct task_struct *p, ...)`, once per exiting
-/// thread; only the thread group leader is reported.
+/// thread; the last one's is the process's end. The main thread's need not
+/// be: the others can run on without it.
 #[btf_tracepoint(function = "sched_process_exit")]
 pub fn sched_process_exit(ctx: BtfTracePointContext) -> i32 {
+    let task: *const u8 = ctx.arg(0);
     let pid_tgid = bpf_get_current_pid_tgid();
     let tgid = (pid_tgid >> 32) as u32;
-    if pid_tgid as u32 != tgid {
-        return 0;
-    }
-    let task: *const u8 = ctx.arg(0);
-    let Some(mut entry) = EVENTS.reserve::<ExitEvent>(0) else { return 0 };
-    let ev = entry.as_mut_ptr();
     unsafe {
+        let signal = read_at::<*const u8>(task, off(&OFF_TASK_SIGNAL)).unwrap_or(core::ptr::null());
+        // The threads that have not begun to exit; the kernel took this one
+        // off before the tracepoint. Two that end at once can both see 0:
+        // userspace drops the second event.
+        match read_at::<i32>(signal, off(&OFF_SIGNAL_LIVE)) {
+            Some(0) => {}
+            Some(_) => return 0,
+            None if pid_tgid as u32 != tgid => return 0,
+            None => {}
+        }
+        let leader = match read_at::<*const u8>(task, off(&OFF_TASK_LEADER)) {
+            Some(l) if !l.is_null() => l,
+            _ => task,
+        };
+        // Its status is the one every thread exits with, or where each
+        // ended by itself (before Linux 5.18), the main thread's.
+        let whole = read_at::<u32>(signal, off(&OFF_SIGNAL_FLAGS)).unwrap_or(SIGNAL_GROUP_EXIT) & SIGNAL_GROUP_EXIT;
+        let status = if whole != 0 { task } else { leader };
+        let Some(mut entry) = event_slot::<ExitEvent>() else { return 0 };
+        let ev = entry.as_mut_ptr();
         (*ev).header = EventHeader { kind: EventKind::Exit as u32, tgid, ts_ns: bpf_ktime_get_boot_ns() };
-        (*ev).ppid = parent_tgid(task);
-        (*ev).exit_code = read_at::<u32>(task, off(&OFF_TASK_EXIT_CODE)).unwrap_or(u32::MAX);
-        (*ev).start_ns = read_at::<u64>(task, off(&OFF_TASK_START_BOOTTIME)).unwrap_or(0);
-        current_comm(&raw mut (*ev).comm);
+        (*ev).ppid = parent_tgid(leader);
+        (*ev).exit_code = read_at::<u32>(status, off(&OFF_TASK_EXIT_CODE)).unwrap_or(u32::MAX);
+        (*ev).start_ns = read_at::<u64>(leader, off(&OFF_TASK_START_BOOTTIME)).unwrap_or(0);
+        // The process's name, not that of the thread that ended last.
+        (*ev).comm[0] = 0;
+        let comm = off(&OFF_TASK_COMM);
+        if comm != offsets::UNKNOWN {
+            let _ = bpf_probe_read_kernel_str_bytes(leader.add(comm as usize), &mut (*ev).comm);
+        } else {
+            current_comm(&raw mut (*ev).comm);
+        }
+        entry.submit(0);
     }
-    entry.submit(0);
     0
 }
 
@@ -433,7 +605,7 @@ fn count_file(tgid: u32, field: usize) {
 /// folders, and the names of the first four levels.
 #[inline(always)]
 unsafe fn send_file(dentry: *const u8, op: u8, kind: u8, level: u8, flags: u32) {
-    let Some(mut entry) = EVENTS.reserve::<FileEvent>(0) else { return };
+    let Some(mut entry) = sec_slot::<FileEvent>() else { return };
     let ev = entry.as_mut_ptr();
     unsafe {
         (*ev).header =
@@ -443,7 +615,7 @@ unsafe fn send_file(dentry: *const u8, op: u8, kind: u8, level: u8, flags: u32) 
         (*ev).op = op;
         (*ev).kind = kind;
         (*ev).level = level;
-        (*ev)._pad = 0;
+        (*ev).ppid = parent_tgid(bpf_get_current_task() as *const u8);
         current_comm(&raw mut (*ev).comm);
         let mut d = dentry;
         let mut depth = 0u8;
@@ -552,11 +724,22 @@ pub fn inode_rename(ctx: FEntryContext) -> i32 {
     0
 }
 
-/// `security_inode_symlink(dir, dentry, old_name)`: `systemctl enable`
-/// links units into a `.wants` folder.
+/// `security_inode_symlink(dir, dentry, old_name)`, and since Linux 7.4
+/// `(idmap, dir, dentry, old_name)`: `systemctl enable` links units into a
+/// `.wants` folder.
 #[fentry(function = "security_inode_symlink")]
 pub fn inode_symlink(ctx: FEntryContext) -> i32 {
-    let dentry: *const u8 = ctx.arg(1);
+    // A read for each place, in assembly: the compiler would make it one read
+    // at a computed place, which the verifier refuses.
+    let args = ctx.as_ptr();
+    let dentry: *const u8;
+    unsafe {
+        if off(&ARG_SYMLINK_DENTRY) == 2 {
+            asm!("{to} = *(u64 *)({args} + 16)", args = in(reg) args, to = out(reg) dentry);
+        } else {
+            asm!("{to} = *(u64 *)({args} + 8)", args = in(reg) args, to = out(reg) dentry);
+        }
+    }
     unsafe {
         // A new name has no inode yet: start from its folder.
         let (kind, level) = watched_levels(dentry, 0);
@@ -575,7 +758,7 @@ pub fn inode_symlink(ctx: FEntryContext) -> i32 {
 pub fn ptrace_attach(ctx: FEntryContext) -> i32 {
     let task: *const u8 = ctx.arg(0);
     let request: u64 = ctx.arg(1);
-    let Some(mut entry) = EVENTS.reserve::<PtraceEvent>(0) else { return 0 };
+    let Some(mut entry) = sec_slot::<PtraceEvent>() else { return 0 };
     let ev = entry.as_mut_ptr();
     unsafe {
         (*ev).header =
@@ -618,7 +801,7 @@ pub fn commit_creds(ctx: FEntryContext) -> i32 {
                 return 0;
             }
         }
-        let Some(mut entry) = EVENTS.reserve::<CredEvent>(0) else { return 0 };
+        let Some(mut entry) = sec_slot::<CredEvent>() else { return 0 };
         let ev = entry.as_mut_ptr();
         (*ev).header =
             EventHeader { kind: EventKind::Cred as u32, tgid: current_tgid(), ts_ns: bpf_ktime_get_boot_ns() };
@@ -994,7 +1177,10 @@ fn sample(ctx: &SkBuffContext, way: u8) -> Option<()> {
             return None;
         }
         let record = core::slice::from_raw_parts(s as *const u8, size_of::<FlowHeader>() + n);
-        FLOWS.output(record, 0).ok()
+        if FLOWS.output(record, 0).is_err() {
+            count_lost(lost::FLOWS);
+        }
+        Some(())
     }
 }
 

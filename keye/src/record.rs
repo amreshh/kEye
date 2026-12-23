@@ -32,7 +32,7 @@ use crate::write;
 /// The file's first bytes; [`FORMAT`] follows.
 const MAGIC: &[u8; 7] = b"KEYEREC";
 /// The layout of the frames, which is the snapshot's.
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 /// Deflate level: fast, and most of what the higher ones save.
 const LEVEL: u8 = 3;
 /// The most a frame may inflate to; anything bigger is not kEye's.
@@ -566,7 +566,7 @@ impl Player {
     }
 
     /// The frame `secs` from the one shown, by time, not by count: frames
-    /// can be missing where kEye was paused.
+    /// can be missing where kEye was not running.
     pub fn by_time(&self, secs: i64) -> usize {
         let want = self.epoch(self.pos) + secs;
         let i = self.frames.partition_point(|f| f.epoch < want);
@@ -814,7 +814,7 @@ mod tests {
             layout.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         assert_eq!(
             (FORMAT, hash),
-            (1, 0x1aac_f0b9_0f10_b139),
+            (2, 0x84bf_a955_0c70_09a8),
             "the snapshot changed. If a field was added, removed, moved or changed its type, raise FORMAT; \
              then put the new pair here. (If something was only renamed, the hash alone is enough.)"
         );

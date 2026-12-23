@@ -6,10 +6,11 @@
 //! filesystem, which `/proc/self/mountinfo` puts in place.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use keye_common::{CWD_DEPTH, CWD_NAME_LEN, CwdEvent, cstr_bytes};
+
+use crate::detect::rules;
 
 /// How long a reading of the mounts is good for.
 const MOUNTS_FOR: Duration = Duration::from_secs(2);
@@ -31,22 +32,36 @@ pub struct Resolver {
     read_at: Option<Instant>,
     /// Folders by pid, until their exec event comes.
     waiting: HashMap<u32, String>,
+    /// Programs in a folder anyone may write in, by pid, until then.
+    programs: HashMap<u32, String>,
 }
 
 impl Resolver {
     /// Takes the folder of the exec whose event comes next.
     pub fn cwd(&mut self, e: &CwdEvent) {
+        self.mounts();
+        let dir = inside(e, false).and_then(|p| place(&self.mounts, e.dev, &p));
+        keep(&mut self.waiting, e.header.tgid, dir);
+    }
+
+    /// Takes the program's file of the exec whose event comes next: where
+    /// it is, whatever link the path exec was given goes through.
+    pub fn exe(&mut self, e: &CwdEvent) {
+        self.mounts();
+        let file = inside(e, true).and_then(|p| place_program(&self.mounts, e.dev, &p));
+        keep(&mut self.programs, e.header.tgid, file);
+    }
+
+    /// The program's file, if it was sent.
+    pub fn program(&mut self, pid: u32) -> Option<String> {
+        self.programs.remove(&pid)
+    }
+
+    /// Reads what is mounted again when that is old.
+    fn mounts(&mut self) {
         if self.read_at.is_none_or(|t| t.elapsed() >= MOUNTS_FOR) {
             self.read_at = Some(Instant::now());
             self.mounts = std::fs::read_to_string("/proc/self/mountinfo").map(|t| parse(&t)).unwrap_or_default();
-        }
-        if self.waiting.len() >= MAX_WAITING {
-            self.waiting.clear();
-        }
-        if let Some(dir) = inside(e).and_then(|p| place(&self.mounts, e.dev, &p)) {
-            self.waiting.insert(e.header.tgid, dir);
-        } else {
-            self.waiting.remove(&e.header.tgid);
         }
     }
 
@@ -71,14 +86,26 @@ impl Resolver {
             .filter(|&&p| p != 0)
             .filter_map(|p| std::fs::read_link(format!("/proc/{p}/cwd")).ok())
             .map(|dir| clean(&format!("{}/{file}", dir.display())))
-            .find(|p| Path::new(p).exists())
+            .find(|p| crate::lookup::exists(p).now() == Some(true))
             .unwrap_or_else(|| file.to_string())
     }
 }
 
+/// Keeps `path` for `pid`, or nothing where it is not known.
+fn keep(map: &mut HashMap<u32, String>, pid: u32, path: Option<String>) {
+    if map.len() >= MAX_WAITING {
+        map.clear();
+    }
+    match path {
+        Some(p) => map.insert(pid, p),
+        None => map.remove(&pid),
+    };
+}
+
 /// The folder's path from the root of its filesystem; `None` when the
-/// event does not hold all of it.
-fn inside(e: &CwdEvent) -> Option<String> {
+/// event does not hold all of it. With `cut`, a name that may have been cut
+/// is good enough: the folders above it still say where it is.
+fn inside(e: &CwdEvent, cut: bool) -> Option<String> {
     let names = &e.names[..(e.depth as usize).min(CWD_DEPTH)];
     if e.whole == 0 {
         return None;
@@ -87,7 +114,7 @@ fn inside(e: &CwdEvent) -> Option<String> {
     for n in names.iter().rev() {
         let n = cstr_bytes(n);
         // As long as fits: probably cut.
-        if n.is_empty() || n.len() >= CWD_NAME_LEN - 1 {
+        if n.is_empty() || (!cut && n.len() >= CWD_NAME_LEN - 1) {
             return None;
         }
         out.push('/');
@@ -99,18 +126,34 @@ fn inside(e: &CwdEvent) -> Option<String> {
     Some(out)
 }
 
-/// Where `path` of the filesystem `dev` is mounted. Of several mounts, the
-/// one of the innermost folder: a btrfs subvolume, not the whole disk.
+/// Where `path` of the filesystem `dev` is mounted, everywhere it is. The
+/// one of the innermost folder comes first: a btrfs subvolume, not the
+/// whole disk.
+fn places(mounts: &[Mount], dev: u32, path: &str) -> Vec<String> {
+    let mut found: Vec<(usize, String)> = mounts
+        .iter()
+        .filter(|m| m.dev == dev)
+        .filter_map(|m| {
+            let root = m.root.trim_end_matches('/');
+            let rest = path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/'))?;
+            Some((root.len(), clean(&format!("{}/{rest}", m.at))))
+        })
+        .collect();
+    found.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 fn place(mounts: &[Mount], dev: u32, path: &str) -> Option<String> {
-    let mut best: Option<(&Mount, &str)> = None;
-    for m in mounts.iter().filter(|m| m.dev == dev) {
-        let root = m.root.trim_end_matches('/');
-        let Some(rest) = path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/')) else { continue };
-        if best.is_none_or(|(b, _)| root.len() > b.root.trim_end_matches('/').len()) {
-            best = Some((m, rest));
-        }
-    }
-    best.map(|(m, rest)| clean(&format!("{}/{rest}", m.at)))
+    places(mounts, dev, path).into_iter().next()
+}
+
+/// Where a program is. Its folder can also be mounted at a second place
+/// (`/usr` in a chroot): it is in /tmp if any of them is, and else in the
+/// system's folders if any is.
+fn place_program(mounts: &[Mount], dev: u32, path: &str) -> Option<String> {
+    let all = places(mounts, dev, path);
+    let tmp = all.iter().find(|p| rules::in_tmp(p));
+    tmp.or_else(|| all.iter().find(|p| rules::in_packages(p))).or(all.first()).cloned()
 }
 
 /// `/proc/self/mountinfo`: `36 35 0:32 /@home /home rw,... - btrfs ...`.
@@ -212,9 +255,33 @@ broken";
     #[test]
     fn a_folder_that_is_cut_short_is_not_used() {
         let long = "n".repeat(CWD_NAME_LEN - 1);
-        assert_eq!(inside(&event(1, 45, &["a"], false)), None);
-        assert_eq!(inside(&event(1, 45, &["a", &long], true)), None);
-        assert_eq!(inside(&event(1, 45, &["b", "a"], true)).as_deref(), Some("/a/b"));
+        assert_eq!(inside(&event(1, 45, &["a"], false), false), None);
+        assert_eq!(inside(&event(1, 45, &["a", &long], true), false), None);
+        assert_eq!(inside(&event(1, 45, &["b", "a"], true), false).as_deref(), Some("/a/b"));
+    }
+
+    #[test]
+    fn a_program_in_tmp_is_known_by_its_own_path() {
+        let mut r = resolver();
+        let gone = u32::MAX - 1;
+        r.exe(&event(gone, 45, &["x", ".hidden"], true));
+        assert_eq!(r.absolute("/home/dev/link", gone, 0), "/home/dev/link", "as typed");
+        assert_eq!(r.program(gone).as_deref(), Some("/tmp/.hidden/x"));
+        assert_eq!(r.program(gone), None, "for one exec");
+        // A name too long to be sent whole does not hide where it is.
+        let long = "n".repeat(CWD_NAME_LEN - 1);
+        r.exe(&event(gone, 45, &[&long], true));
+        assert!(r.program(gone).unwrap().starts_with("/tmp/nnn"));
+    }
+
+    #[test]
+    fn a_program_mounted_twice_is_the_systems() {
+        let mounts =
+            parse("22 1 0:30 /@ / rw - btrfs /dev/sda2 rw\n30 22 0:30 /@/usr /srv/chroot/usr rw - btrfs /dev/sda2 rw");
+        assert_eq!(place_program(&mounts, 30, "/@/usr/bin/apt").as_deref(), Some("/usr/bin/apt"));
+        assert_eq!(place(&mounts, 30, "/@/usr/bin").as_deref(), Some("/srv/chroot/usr/bin"));
+        assert_eq!(place_program(&mounts, 30, "/@/root/apt").as_deref(), Some("/root/apt"));
+        assert_eq!(place_program(&mounts, 31, "/@/usr/bin/apt"), None, "mounted only for the process");
     }
 
     #[test]
