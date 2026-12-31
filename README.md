@@ -244,7 +244,7 @@ programs:
 cd packaging/aur/keye-git && makepkg -si
 ```
 
-**From source**, with Rust 1.98 or newer,
+**From source**, with Rust 1.101 or newer,
 [bpf-linker](https://github.com/aya-rs/bpf-linker) and the Rust standard
 library's source (`rust-src`). No nightly toolchain is needed. On Arch
 Linux:

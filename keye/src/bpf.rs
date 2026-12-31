@@ -1359,7 +1359,7 @@ pub fn check() -> (String, bool) {
     // Where a program's hook is missing its stand-ins do its job, and
     // where it is not they are not needed.
     let replaced = |name: &str| !stand_ins(name).is_empty() && !hook(name);
-    let used: Vec<_> = PROGRAMS.iter().filter(|p| !replaced(p.0) && !stands_in_for(p.0).is_some_and(&hook)).collect();
+    let used: Vec<_> = PROGRAMS.iter().filter(|p| !replaced(p.0) && !stands_in_for(p.0).is_some_and(hook)).collect();
     let missing = used.iter().filter(|p| !found(p.1, p.2)).count();
     let _ = writeln!(out, "hooks      {}/{} found in the kernel", used.len() - missing, used.len());
     for &(name, kind, target) in PROGRAMS {

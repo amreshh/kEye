@@ -123,7 +123,7 @@ impl DiskSampler {
                 let ios = delta(c.reads, p.reads) + delta(c.writes, p.writes);
                 let waited = delta(c.ms_reading, p.ms_reading) + delta(c.ms_writing, p.ms_writing);
                 // No request finished: there is no time per request to show.
-                d.await_ms = (ios > 0).then(|| waited as f32 / ios as f32);
+                d.await_ms = (ios > 0).then_some(waited as f32 / ios as f32);
                 d.read_hist.push(d.read_bps as f32);
                 d.write_hist.push(d.write_bps as f32);
             }
