@@ -9,7 +9,7 @@ exclude = ["keye-ebpf"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"  # aya 0.16
+rust-version = "1.101"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/amreshh/kEye"
 
